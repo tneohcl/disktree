@@ -12,7 +12,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR};
 
+const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
 
 /// Owned handle closed on drop.
 pub struct Handle(pub HANDLE);
@@ -55,6 +57,93 @@ pub fn is_elevated() -> bool {
         );
         ok.is_ok() && el.TokenIsElevated != 0
     }
+}
+
+/// What kind of drive a letter is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Network,
+    Removable,
+}
+
+/// One drive for the drive picker.
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    /// `C:\` style root.
+    pub root: String,
+    pub kind: DriveKind,
+    /// Volume label ("Local Disk" style name), may be empty.
+    pub label: String,
+    /// `\\server\share` for a mapped network drive.
+    pub remote: Option<String>,
+    /// Capacity and free space; `None` when the drive did not answer
+    /// (for example a disconnected network share).
+    pub info: Option<VolumeInfo>,
+}
+
+/// Fixed and network drives (removable ones too when `removable`), with
+/// label, share name and space. Network drives can take a few seconds to
+/// answer, so call this off the UI thread. An elevated process does not see
+/// the drives the user mapped without elevation.
+pub fn list_drives(removable: bool) -> Vec<DriveInfo> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        let w = wide(&root);
+        let kind = match unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } {
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_REMOVABLE if removable => DriveKind::Removable,
+            _ => continue,
+        };
+        let remote = if kind == DriveKind::Network { unc_of(&root) } else { None };
+        let info = volume_info(&root);
+        out.push(DriveInfo { label: volume_label(&root), root, kind, remote, info });
+    }
+    out
+}
+
+/// The `\\server\share` a mapped drive letter points at.
+fn unc_of(root: &str) -> Option<String> {
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    let local = wide(&root[..2]);
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let r = unsafe { WNetGetConnectionW(PCWSTR(local.as_ptr()), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+    if r.0 != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn volume_label(root: &str) -> String {
+    let w = wide(root);
+    let mut name = [0u16; 261];
+    if unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut name), None, None, None, None) }.is_err() {
+        return String::new();
+    }
+    let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..n])
+}
+
+/// True for a UNC path (`\\server\share\...`) or a path on a mapped
+/// network drive.
+pub fn is_remote(path: &str) -> bool {
+    if path.starts_with("\\\\") && !path.starts_with("\\\\?\\") && !path.starts_with("\\\\.\\") {
+        return true;
+    }
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let w = wide(&format!("{}:\\", b[0] as char));
+        return unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == DRIVE_REMOTE;
+    }
+    false
 }
 
 /// Local fixed drives, as `C:\` style roots.
@@ -187,4 +276,33 @@ pub fn filetime_local(ft: u64) -> String {
         }
     }
     format!("{:04}-{:02}-{:02} {:02}:{:02}", loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute)
+}
+
+/// Delete `path` (a file, or a folder with everything in it). The caller
+/// has already asked the user. With `permanent` false it goes to the Recycle
+/// Bin, and Windows itself warns before anything would be destroyed instead
+/// (too big for the bin, or a drive without one); with `permanent` true it
+/// is deleted outright (Shift+Delete). Returns `Ok(true)` when the item is
+/// gone, `Ok(false)` when it was cancelled.
+pub fn delete_path(path: &str, permanent: bool) -> Result<bool, String> {
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    // Double-NUL terminated list with one entry.
+    let mut from: Vec<u16> = path.encode_utf16().collect();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: if permanent { FOF_NOCONFIRMATION.0 as u16 } else { (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING).0 as u16 },
+        ..Default::default()
+    };
+    let r = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted.as_bool() {
+        return Ok(false);
+    }
+    if r != 0 {
+        return Err(format!("Windows could not delete it (error 0x{r:X})"));
+    }
+    Ok(!std::path::Path::new(path).exists() && std::fs::symlink_metadata(path).is_err())
 }

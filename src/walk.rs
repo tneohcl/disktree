@@ -320,7 +320,16 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
     let threads = std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8));
+        .unwrap_or_else(|| {
+            // Network listings wait on round trips rather than the local
+            // kernel, so more of them in flight helps.
+            // H:\ share, 43k items: 16 threads 71 s, 64 threads 44 s.
+            if crate::win::is_remote(&root) {
+                64
+            } else {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+            }
+        });
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
     pool.scope(|s| {
         let sh = &sh;

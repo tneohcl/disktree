@@ -7,12 +7,15 @@
 //! * [`walk`]    parallel directory enumeration fallback
 //! * [`scan`]    picks the scanner
 //!
-//! Nothing in this crate deletes, moves or writes user files.
+//! The scanners only read. Deleting happens only from the window, after
+//! the user confirms ([`win::delete_path`], or a command from the Windows
+//! right-click menu, [`shellmenu`]).
 
 pub mod format;
 pub mod mft;
 pub mod model;
 pub mod scan;
+pub mod shellmenu;
 pub mod treemap;
 pub mod ui;
 pub mod volume;

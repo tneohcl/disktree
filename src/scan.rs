@@ -61,12 +61,17 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
     let start = Instant::now();
     let path = normalise(&req.path);
     let drive = is_drive_root(&path);
-    let vol = if drive { crate::win::volume_info(&path) } else { None };
+    let remote = crate::win::is_remote(&path);
+    // A share's space belongs to the whole server volume (other shares,
+    // snapshots, quotas), so it is not compared with what the walk finds.
+    let vol = if drive && !remote { crate::win::volume_info(&path) } else { None };
     let ntfs = vol.as_ref().map(|v| v.fs.eq_ignore_ascii_case("NTFS")).unwrap_or(false);
 
     let mut note = None;
     let mut tree = None;
-    if drive && ntfs && !req.force_walk {
+    if remote {
+        note = Some("network drive: directory walk".into());
+    } else if drive && ntfs && !req.force_walk {
         if crate::win::is_elevated() {
             progress.set_phase("reading MFT");
             match crate::volume::scan_mft(&path, progress) {
@@ -84,9 +89,12 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
         Some(t) => t,
         None => {
             progress.set_phase("walking folders");
-            let t = crate::walk::scan_walk_with(&path, progress, !req.skip_streams)?;
-            if req.skip_streams {
-                let n = "alternate data streams not counted (quick walk)";
+            // Asking every file for its streams costs a network round trip
+            // per file, so network walks always skip it.
+            let skip = req.skip_streams || remote;
+            let t = crate::walk::scan_walk_with(&path, progress, !skip)?;
+            if skip {
+                let n = if remote { "alternate data streams not counted" } else { "alternate data streams not counted (quick walk)" };
                 note = Some(match note {
                     Some(o) => format!("{o}; {n}"),
                     None => n.to_string(),

@@ -182,3 +182,25 @@ fn formatting() {
     assert!((format::percent(1, 4) - 25.0).abs() < 1e-9);
     assert_eq!(format::percent(1, 0), 0.0);
 }
+
+#[test]
+fn remove_takes_a_subtree_out_of_every_total() {
+    let mut b = TreeBuilder::new("X:\\");
+    let a = b.add(0, "a", Entry::dir());
+    let sub = b.add(a, "sub", Entry::dir());
+    b.add(sub, "f1.mp4", Entry::file(100, 4096));
+    b.add(sub, "f2.mp4", Entry::file(50, 4096));
+    b.add(a, "keep.txt", Entry::file(10, 4096));
+    let mut t = b.finish(ScanStats::default());
+    let find = |t: &disktree::model::Tree, name: &str| (0..t.nodes.len() as u32).find(|&n| t.name(n) == name).unwrap();
+    let (a, sub) = (find(&t, "a"), find(&t, "sub"));
+    assert!(t.remove(sub));
+    assert!(!t.remove(sub), "twice is a no-op");
+    assert!(!t.remove(t.root), "the root stays");
+    assert_eq!(t.children(a).len(), 1);
+    let root = t.node(t.root);
+    assert_eq!((root.t_size, root.t_alloc, root.t_files, root.t_dirs), (10, 4096, 1, 1));
+    assert_eq!(t.node(a).t_files, 1);
+    assert!(t.largest_files(10, true).iter().all(|&n| t.name(n) == "keep.txt"));
+    assert_eq!(t.ext_summary().iter().map(|e| e.files).sum::<u64>(), 1, "only keep.txt left by type");
+}

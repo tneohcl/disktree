@@ -11,7 +11,7 @@ use egui_extras::{Column, TableBuilder};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = token::SELECT;
 const ROW_H: f32 = 20.0;
@@ -38,8 +38,36 @@ struct Running {
     path: String,
 }
 
+/// A delete running on a worker thread.
+struct Deleting {
+    node: u32,
+    path: String,
+    permanent: bool,
+    rx: crossbeam_channel::Receiver<Result<bool, String>>,
+}
+
 pub struct DiskTreeApp {
-    drives: Vec<String>,
+    /// Drives for the picker; refreshed on a worker thread because network
+    /// drives can take seconds to answer.
+    drive_list: Vec<win::DriveInfo>,
+    drives_rx: Option<crossbeam_channel::Receiver<Vec<win::DriveInfo>>>,
+    /// Main window handle, for the Windows right-click menu.
+    hwnd: Option<isize>,
+    /// Right-click on an item: open the Windows menu for it after this frame.
+    menu_req: Option<u32>,
+    /// Item waiting for confirmation before it is deleted (node, permanent).
+    delete_ask: Option<(u32, bool)>,
+    deleting: Option<Deleting>,
+    /// After a Windows menu command: drop the item from the tree once it is
+    /// gone from disk (node, path, since).
+    watch_gone: Option<(u32, String, Instant)>,
+    /// Last result of a delete or menu command, shown in the status bar.
+    notice: Option<(String, bool)>,
+    /// Rows that fit in the tree view (Page Up / Page Down step).
+    tree_page: usize,
+    /// How to scroll the selection into view: centred after a click
+    /// elsewhere, minimal when moving with the keyboard.
+    scroll_align: Option<Align>,
     target: String,
     force_walk: bool,
     quick_walk: bool,
@@ -89,13 +117,21 @@ pub struct DiskTreeApp {
 impl DiskTreeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<String>) -> Self {
         style(&cc.egui_ctx);
-        let drives = win::fixed_drives();
         let target = initial
             .clone()
             .map(|p| normalise(&p))
-            .unwrap_or_else(|| drives.first().cloned().unwrap_or_else(|| "C:\\".into()));
+            .unwrap_or_else(|| win::fixed_drives().first().cloned().unwrap_or_else(|| "C:\\".into()));
         let mut app = DiskTreeApp {
-            drives,
+            drive_list: Vec::new(),
+            drives_rx: None,
+            hwnd: None,
+            menu_req: None,
+            delete_ask: None,
+            deleting: None,
+            watch_gone: None,
+            notice: None,
+            tree_page: 20,
+            scroll_align: Some(Align::Center),
             target,
             force_walk: false,
             quick_walk: false,
@@ -130,6 +166,7 @@ impl DiskTreeApp {
             last_avail: Vec2::ZERO,
             map_top: 0.0,
         };
+        app.refresh_drives(&cc.egui_ctx);
         if initial.is_some() {
             app.start_scan(&cc.egui_ctx);
         }
@@ -143,6 +180,28 @@ impl DiskTreeApp {
         (self.col_w, self.name_edge)
     }
 
+    /// Path of the selected item (for UI tests).
+    pub fn selected_path(&self) -> Option<String> {
+        let t = self.tree.as_ref()?;
+        (self.selected != NONE).then(|| t.path(self.selected))
+    }
+
+    /// True once a scan finished and nothing is running.
+    pub fn is_idle_with_tree(&self) -> bool {
+        self.tree.is_some() && self.running.is_none() && self.deleting.is_none()
+    }
+
+    /// The item waiting in the delete dialog, if the dialog is open.
+    pub fn delete_pending(&self) -> Option<(String, bool)> {
+        let (n, p) = self.delete_ask?;
+        Some((self.tree.as_ref()?.path(n), p))
+    }
+
+    /// Total size on disk of the scanned root (for UI tests).
+    pub fn root_files(&self) -> u64 {
+        self.tree.as_ref().map(|t| t.node(t.root).t_files).unwrap_or(0)
+    }
+
     pub fn pane_fractions(&self) -> (f32, f32) {
         (self.map_frac, self.side_frac)
     }
@@ -150,6 +209,344 @@ impl DiskTreeApp {
     /// Y of the splitter above the map in the last frame (for layout checks).
     pub fn map_top_edge(&self) -> f32 {
         self.map_top
+    }
+
+    fn refresh_drives(&mut self, ctx: &egui::Context) {
+        if self.drives_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx2 = ctx.clone();
+        let _ = std::thread::Builder::new().name("drives".into()).spawn(move || {
+            let _ = tx.send(win::list_drives(false));
+            ctx2.request_repaint();
+        });
+        self.drives_rx = Some(rx);
+    }
+
+    fn poll_drives(&mut self) {
+        if let Some(rx) = &self.drives_rx
+            && let Ok(list) = rx.try_recv()
+        {
+            self.drive_list = list;
+            self.drives_rx = None;
+        }
+    }
+
+    /// Text for the drive picker's closed state.
+    fn target_text(&self) -> String {
+        match self.drive_list.iter().find(|d| d.root.eq_ignore_ascii_case(&self.target)) {
+            Some(d) => format!("{}  {}", d.root.trim_end_matches('\\'), drive_name(d)),
+            None => self.target.clone(),
+        }
+    }
+
+    /// Keyboard control of the folder tree and the map. Off while a text box
+    /// has the keyboard or a dialog is open.
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        use egui::Modifiers as M;
+        if ctx.egui_wants_keyboard_input() || self.delete_ask.is_some() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let k = |m: M, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
+        if k(M::NONE, Key::F5) && self.running.is_none() {
+            self.start_scan(ctx);
+            return;
+        }
+        if k(M::COMMAND, Key::L) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("target_path")));
+            return;
+        }
+        if self.tree.is_none() || self.running.is_some() {
+            return;
+        }
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        let cur = self.rows.iter().position(|r| r.0 == self.selected).unwrap_or(0);
+        let last = self.rows.len().saturating_sub(1);
+        let mut go: Option<usize> = None;
+        if k(M::NONE, Key::ArrowDown) {
+            go = Some((cur + 1).min(last));
+        }
+        if k(M::NONE, Key::ArrowUp) {
+            go = Some(cur.saturating_sub(1));
+        }
+        if k(M::NONE, Key::PageDown) {
+            go = Some((cur + self.tree_page).min(last));
+        }
+        if k(M::NONE, Key::PageUp) {
+            go = Some(cur.saturating_sub(self.tree_page));
+        }
+        if k(M::NONE, Key::Home) {
+            go = Some(0);
+        }
+        if k(M::NONE, Key::End) {
+            go = Some(last);
+        }
+        let n = self.selected;
+        if n != NONE {
+            let t = self.tree.as_ref().unwrap();
+            let nd = t.node(n);
+            let has_kids = nd.is_dir() && !t.children(n).is_empty();
+            let (root, parent, synth) = (t.root, nd.parent, nd.has(flags::SYNTHETIC));
+            if k(M::NONE, Key::ArrowRight) {
+                if has_kids && !self.expanded.contains(&n) {
+                    self.expanded.insert(n);
+                    self.rows_dirty = true;
+                } else if has_kids {
+                    go = Some((cur + 1).min(last));
+                }
+            }
+            if k(M::NONE, Key::ArrowLeft) {
+                if has_kids && self.expanded.contains(&n) && n != root {
+                    self.expanded.remove(&n);
+                    self.rows_dirty = true;
+                } else if n != root && parent != NONE {
+                    let p = parent;
+                    self.keyboard_select(p);
+                }
+            }
+            if k(M::NONE, Key::Space) && has_kids && n != root {
+                if !self.expanded.remove(&n) {
+                    self.expanded.insert(n);
+                }
+                self.rows_dirty = true;
+            }
+            if k(M::NONE, Key::Enter) {
+                // Zoom the map into the folder (a file: its folder).
+                self.set_focus(n);
+                self.picked = None;
+            }
+            if k(M::COMMAND, Key::E) && !synth {
+                let path = self.tree.as_ref().unwrap().path(n);
+                win::show_in_explorer(&path);
+            }
+            if k(M::SHIFT, Key::Delete) {
+                self.ask_delete(n, true);
+            } else if k(M::NONE, Key::Delete) {
+                self.ask_delete(n, false);
+            }
+            if k(M::SHIFT, Key::F10) {
+                self.menu_req = Some(n);
+            }
+        }
+        if k(M::NONE, Key::Backspace) || k(M::ALT, Key::ArrowUp) {
+            let t = self.tree.as_ref().unwrap();
+            if self.focus != t.root && t.node(self.focus).parent != NONE {
+                self.focus = t.node(self.focus).parent;
+                self.picked = None;
+            }
+        }
+        if let Some(i) = go
+            && let Some(&(row, _)) = self.rows.get(i)
+        {
+            self.keyboard_select(row);
+        }
+    }
+
+    fn keyboard_select(&mut self, n: u32) {
+        self.selected = n;
+        self.picked = None;
+        self.scroll_to_selected = true;
+        self.scroll_align = None;
+        self.set_focus_if_outside(n);
+    }
+
+    /// Why `n` cannot be deleted, if it cannot.
+    fn delete_blocked(&self, n: u32) -> Option<&'static str> {
+        let t = self.tree.as_ref()?;
+        let nd = t.node(n);
+        if self.running.is_some() || self.deleting.is_some() {
+            Some("wait for the current scan or delete to finish")
+        } else if n == t.root {
+            Some("it is the scanned drive or folder itself")
+        } else if nd.has(flags::SYNTHETIC) {
+            Some("it is not a real file or folder")
+        } else if nd.has(flags::DELETED) {
+            Some("it is already deleted")
+        } else if self.kinds.get(n as usize) == Some(&Kind::System) {
+            Some("Windows needs it (system file)")
+        } else {
+            None
+        }
+    }
+
+    fn ask_delete(&mut self, n: u32, permanent: bool) {
+        if n == NONE {
+            return;
+        }
+        match self.delete_blocked(n) {
+            Some(why) => {
+                let name = self.tree.as_ref().map(|t| t.name(n).to_string()).unwrap_or_default();
+                self.notice = Some((format!("Can't delete {name}: {why}."), true));
+            }
+            None => self.delete_ask = Some((n, permanent)),
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some((n, perm_key)) = self.delete_ask else { return };
+        let Some(t) = &self.tree else { return };
+        let path = t.path(n);
+        let nd = t.node(n);
+        let remote = win::is_remote(&path);
+        let permanent = perm_key || remote;
+        let lower = path.to_ascii_lowercase();
+        let system_area = ["\\windows", "\\program files", "\\programdata"]
+            .iter()
+            .any(|p| lower.len() > 2 && lower[2..].starts_with(p));
+        let mut confirm = false;
+        let mut cancel = false;
+        let red = Color32::from_rgb(0xff, 0x7a, 0x6a);
+        let modal = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading(if permanent { "Delete permanently?" } else { "Move to the Recycle Bin?" });
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(&path).monospace()).wrap());
+            ui.add_space(4.0);
+            let what = if nd.is_dir() {
+                format!("Folder: {} on disk, {} files, {} folders", bytes(nd.t_alloc), count(nd.t_files), count(nd.t_dirs))
+            } else {
+                format!("File: {} on disk ({})", bytes(nd.t_alloc), bytes(nd.t_size))
+            };
+            ui.label(what);
+            if remote {
+                ui.add_space(4.0);
+                ui.colored_label(red, "This is on a network drive, which has no Recycle Bin.");
+            }
+            if permanent {
+                ui.colored_label(red, "It will be deleted permanently. This cannot be undone.");
+            } else {
+                ui.label(RichText::new("You can restore it from the Recycle Bin.").color(token::TEXT_DIM));
+            }
+            if system_area {
+                ui.colored_label(Color32::from_rgb(0xe8, 0xc0, 0x60), "This is inside a Windows or program folder. Programs may stop working.");
+            }
+            if nd.has(flags::LINK_DUP) || nd.has(flags::REPARSE) {
+                ui.label(RichText::new("This is a link: only the link is removed, not what it points to.").color(token::TEXT_DIM));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let label = if permanent { "Delete permanently" } else { "Move to Recycle Bin" };
+                let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { token::TEXT }))
+                    .fill(if permanent { Color32::from_rgb(0xa8, 0x32, 0x2a) } else { ui.visuals().widgets.inactive.weak_bg_fill });
+                if ui.add(btn).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel || modal.should_close() {
+            self.delete_ask = None;
+            return;
+        }
+        if confirm {
+            self.delete_ask = None;
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let p2 = path.clone();
+            let ctx2 = ctx.clone();
+            let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
+                let _ = tx.send(win::delete_path(&p2, permanent));
+                ctx2.request_repaint();
+            });
+            self.deleting = Some(Deleting { node: n, path, permanent, rx });
+        }
+    }
+
+    fn poll_delete(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.deleting else { return };
+        match d.rx.try_recv() {
+            Ok(r) => {
+                let d = self.deleting.take().unwrap();
+                match r {
+                    Ok(true) => {
+                        let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
+                        self.forget(d.node);
+                        let how = if d.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
+                        self.notice = Some((format!("{how}: {} ({size})", d.path), false));
+                    }
+                    Ok(false) => self.notice = Some(("Delete cancelled.".into(), false)),
+                    Err(e) => {
+                        let gone = !std::path::Path::new(&d.path).exists();
+                        if gone {
+                            self.forget(d.node);
+                        }
+                        self.notice = Some((format!("{e}. Part of it may be deleted: rescan to see what is left."), true));
+                    }
+                }
+            }
+            Err(_) => ctx.request_repaint_after(Duration::from_millis(150)),
+        }
+    }
+
+    /// Take a deleted item out of the tree and every view of it.
+    fn forget(&mut self, n: u32) {
+        let Some(t) = &mut self.tree else { return };
+        let parent = t.node(n).parent;
+        if !t.remove(n) {
+            return;
+        }
+        let gone = |t: &Tree, x: u32| x != NONE && t.node(x).has(flags::DELETED);
+        if gone(t, self.selected) {
+            self.selected = parent;
+        }
+        while gone(t, self.focus) {
+            self.focus = t.node(self.focus).parent;
+        }
+        self.largest = t.largest_files(1000, self.weight == Weight::Alloc);
+        self.types = t.ext_summary();
+        self.picked = None;
+        self.tiles_key.0 = NONE;
+        self.rows_dirty = true;
+    }
+
+    /// Open the Windows right-click menu for `n` at the pointer.
+    fn shell_menu(&mut self, ctx: &egui::Context, n: u32) {
+        let Some(t) = &self.tree else { return };
+        let nd = t.node(n);
+        let Some(hwnd) = self.hwnd else { return };
+        if nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
+            return;
+        }
+        let path = t.path(n);
+        let is_dir = nd.is_dir();
+        let extra: Vec<(u32, &str)> = vec![
+            (1, if is_dir { "disktree: show in treemap" } else { "disktree: show folder in treemap" }),
+            (2, "disktree: copy path"),
+        ];
+        let extended = ctx.input(|i| i.modifiers.shift);
+        let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+        match crate::shellmenu::show(hwnd, &path, &extra, extended) {
+            Ok(crate::shellmenu::Pick::Own(1)) => {
+                self.set_focus(n);
+                self.picked = None;
+            }
+            Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
+            Ok(crate::shellmenu::Pick::Shell { .. }) => {
+                // Delete, cut, rename and the like: notice when it is gone.
+                self.watch_gone = Some((n, path, Instant::now()));
+            }
+            Ok(_) => {}
+            Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
+        }
+    }
+
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        let Some((n, path, since)) = &self.watch_gone else { return };
+        let gone = std::fs::symlink_metadata(path).is_err();
+        if gone {
+            let (n, path) = (*n, path.clone());
+            self.watch_gone = None;
+            self.forget(n);
+            self.notice = Some((format!("Removed from disk: {path}"), false));
+        } else if since.elapsed() > Duration::from_secs(20) {
+            self.watch_gone = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -170,6 +567,7 @@ impl DiskTreeApp {
             })
             .expect("spawn scan thread");
         self.error = None;
+        self.notice = None;
         self.running = Some(Running { progress, rx, started: Instant::now(), path: self.target.clone() });
     }
 
@@ -251,6 +649,7 @@ impl DiskTreeApp {
         }
         self.selected = n;
         self.scroll_to_selected = true;
+        self.scroll_align = Some(Align::Center);
         self.rows_dirty = true;
     }
 
@@ -268,18 +667,46 @@ impl DiskTreeApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("disktree").strong().color(ACCENT).size(16.0));
             ui.separator();
-            let busy = self.running.is_some();
-            for d in self.drives.clone() {
-                let label = d.trim_end_matches('\\').to_string();
-                if ui.add_enabled(!busy, egui::Button::new(label).selected(self.target == d)).clicked() {
-                    self.target = d;
-                    self.start_scan(ui.ctx());
-                }
+            let busy = self.running.is_some() || self.deleting.is_some();
+            let mut chosen: Option<String> = None;
+            let mut refresh = false;
+            ui.add_enabled_ui(!busy, |ui| {
+                let picker = egui::ComboBox::from_id_salt("drive_picker")
+                    .width(230.0)
+                    .height(600.0)
+                    .selected_text(self.target_text())
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(440.0);
+                        if self.drives_rx.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Looking for drives...");
+                            });
+                        }
+                        for d in &self.drive_list {
+                            if drive_row(ui, d, d.root.eq_ignore_ascii_case(&self.target)).clicked() {
+                                chosen = Some(d.root.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Refresh drive list").clicked() {
+                            refresh = true;
+                        }
+                    });
+                picker.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Drive"));
+            });
+            if refresh {
+                self.refresh_drives(ui.ctx());
             }
-            ui.separator();
+            if let Some(root) = chosen {
+                self.target = root;
+                self.start_scan(ui.ctx());
+            }
             let te = ui.add_sized(
-                [260.0, 20.0],
-                egui::TextEdit::singleline(&mut self.target).hint_text("drive or folder, e.g. D:\\_DEV"),
+                [240.0, 20.0],
+                egui::TextEdit::singleline(&mut self.target)
+                    .id(egui::Id::unique("target_path"))
+                    .hint_text("drive, folder or \\\\server\\share  (Ctrl+L)"),
             );
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if ui.add_enabled(!busy, egui::Button::new("Scan")).clicked() || (enter && !busy) {
@@ -337,12 +764,22 @@ impl DiskTreeApp {
                 ));
                 return;
             }
+            if let Some(d) = &self.deleting {
+                ui.spinner();
+                ui.label(format!("Deleting {} ...", d.path));
+                return;
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::from_rgb(0xff, 0x80, 0x70), format!("Scan failed: {e}"));
                 return;
             }
+            if let Some((msg, bad)) = &self.notice {
+                let c = if *bad { Color32::from_rgb(0xff, 0x80, 0x70) } else { ACCENT };
+                ui.colored_label(c, msg);
+                ui.separator();
+            }
             let Some(t) = &self.tree else {
-                ui.label("Pick a drive to scan. Nothing is ever deleted or moved.");
+                ui.label("Pick a drive to scan. Scanning only reads; nothing is deleted unless you ask and confirm.");
                 return;
             };
             let root = t.node(t.root);
@@ -401,6 +838,15 @@ impl DiskTreeApp {
             self.focus = n;
             ui.close();
         }
+        ui.separator();
+        if ui.add_enabled(self.delete_blocked(n).is_none(), egui::Button::new("Delete (Recycle Bin)...")).clicked() {
+            self.ask_delete(n, false);
+            ui.close();
+        }
+        if ui.add_enabled(self.delete_blocked(n).is_none(), egui::Button::new("Delete permanently...")).clicked() {
+            self.ask_delete(n, true);
+            ui.close();
+        }
     }
 
     fn tree_table(&mut self, ui: &mut egui::Ui) {
@@ -436,6 +882,8 @@ impl DiskTreeApp {
         let others: f32 = (1..5).map(|i| init(i, 90.0)).sum::<f32>() + 122.0 + 60.0;
         // First draw: Name gets everything the other columns' defaults leave.
         let name_col = Column::initial(if w[0] > 0.0 { w[0] } else { (avail_w - (84.0 + 84.0 + 110.0 + 80.0 + 120.0) - 60.0).max(220.0) });
+        // Header 22 px, rows ROW_H: what one Page Up / Page Down moves.
+        self.tree_page = (((ui.available_height() - 22.0) / ROW_H).floor() as usize).saturating_sub(1).max(1);
         let mut tb = TableBuilder::new(ui)
             .id_salt(("tree", self.tree_gen))
             .striped(true)
@@ -451,8 +899,11 @@ impl DiskTreeApp {
             .min_scrolled_height(0.0);
         let mut drawn_w = [0.0f32; 6];
         let mut name_edge = Pos2::ZERO;
+        let native = self.hwnd.is_some();
+        let mut menu_to: Option<u32> = None;
+        // Header 22 px, rows ROW_H: what one Page Up / Page Down moves.
         if let Some(r) = scroll_row {
-            tb = tb.scroll_to_row(r, Some(Align::Center));
+            tb = tb.scroll_to_row(r, self.scroll_align);
         }
         let (sort, desc) = (self.sort, self.sort_desc);
         let hdr = |ui: &mut egui::Ui, label: &str, col: SortCol, out: &mut Option<SortCol>| {
@@ -585,7 +1036,11 @@ impl DiskTreeApp {
                 }
                 if resp.secondary_clicked() {
                     clicked = Some(n);
+                    if native {
+                        menu_to = Some(n);
+                    }
                 }
+                if !native {
                 resp.context_menu(|ui| {
                     let synthetic = nd.has(flags::SYNTHETIC);
                     if ui.add_enabled(!synthetic, egui::Button::new("Show in Explorer")).clicked() {
@@ -601,10 +1056,14 @@ impl DiskTreeApp {
                         ui.close();
                     }
                 });
+                }
             });
         });
         if let Some(f) = focus_to {
             self.focus = f;
+        }
+        if menu_to.is_some() {
+            self.menu_req = menu_to;
         }
         if drawn_w[0] > 0.0 {
             self.col_w = drawn_w;
@@ -866,11 +1325,18 @@ impl DiskTreeApp {
             }
         }
         let sel = self.selected;
-        resp.context_menu(|ui| {
-            if sel != NONE {
-                self.node_menu(ui, sel);
-            }
-        });
+        // Files and folders get the Windows menu; aggregate blocks, which
+        // have no path of their own, get disktree's menu for their folder.
+        let native_tile = self.hwnd.is_some() && hover.is_some_and(|h| matches!(h.kind, TileKind::File | TileKind::Dir) && h.depth > 0);
+        if native_tile && resp.secondary_clicked() {
+            self.menu_req = hover.map(|h| h.node);
+        } else {
+            resp.context_menu(|ui| {
+                if sel != NONE {
+                    self.node_menu(ui, sel);
+                }
+            });
+        }
 
         // Details of the selection (path, size, folder context) under the map.
         let t = self.tree.as_ref().unwrap();
@@ -902,6 +1368,7 @@ impl DiskTreeApp {
             SideTab::Largest => {
                 let mut pick = None;
                 let mut menu = None;
+                let native = self.hwnd.is_some();
                 TableBuilder::new(ui)
                     .id_salt("largest")
                     .striped(true)
@@ -939,19 +1406,23 @@ impl DiskTreeApp {
                             if r.secondary_clicked() {
                                 menu = Some(n);
                             }
-                            r.context_menu(|ui| {
-                                if ui.button("Show in Explorer").clicked() {
-                                    win::show_in_explorer(&t.path(n));
-                                    ui.close();
-                                }
-                                if ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(t.path(n));
-                                    ui.close();
-                                }
-                            });
+                            if !native {
+                                r.context_menu(|ui| {
+                                    if ui.button("Show in Explorer").clicked() {
+                                        win::show_in_explorer(&t.path(n));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy path").clicked() {
+                                        ui.ctx().copy_text(t.path(n));
+                                        ui.close();
+                                    }
+                                });
+                            }
                         });
                     });
-                let _ = menu;
+                if native && menu.is_some() {
+                    self.menu_req = menu;
+                }
                 if let Some(n) = pick {
                     self.select(n);
                     self.set_focus(n);
@@ -1154,13 +1625,28 @@ fn style(ctx: &egui::Context) {
         s.visuals.panel_fill = Color32::from_rgb(0x1b, 0x1f, 0x24);
         s.visuals.extreme_bg_color = Color32::from_rgb(0x14, 0x17, 0x1b);
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        // Labels are not text to select: a click on a row selects the item,
+        // with the normal pointer, not a text cursor.
+        s.interaction.selectable_labels = false;
     });
 }
 
 impl eframe::App for DiskTreeApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.hwnd.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                self.hwnd = Some(w.hwnd.get());
+            }
+        }
         self.poll_scan(&ctx);
+        self.poll_drives();
+        self.poll_delete(&ctx);
+        self.poll_watch(&ctx);
+        self.keyboard(&ctx);
 
         // Keyboard: Ctrl+C copies the selected path.
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C))
@@ -1227,5 +1713,73 @@ impl eframe::App for DiskTreeApp {
         }        egui::CentralPanel::default().show(ui, |ui| {
             self.tree_table(ui);
         });
+        self.delete_dialog(&ctx);
+        // The Windows menu runs its own modal loop, so open it after the
+        // frame's layout is done.
+        if let Some(n) = self.menu_req.take() {
+            self.shell_menu(&ctx, n);
+        }
     }
+}
+
+/// "Local Disk", the volume label, or the share for a network drive.
+fn drive_name(d: &win::DriveInfo) -> String {
+    match (d.kind, d.label.is_empty()) {
+        (win::DriveKind::Network, _) => {
+            let share = d.remote.as_deref().unwrap_or("");
+            if d.label.is_empty() { format!("network  {share}") } else { format!("{}  ({share})", d.label) }
+        }
+        (win::DriveKind::Removable, true) => "Removable".into(),
+        (_, true) => "Local Disk".into(),
+        (_, false) => d.label.clone(),
+    }
+}
+
+/// One row of the drive picker: letter, name, used/free and a usage bar.
+fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Response {
+    let w = ui.available_width().max(420.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::same(3), ACCENT.gamma_multiply(0.18));
+    }
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(3), Color32::from_white_alpha(14));
+    }
+    let r = rect.shrink2(Vec2::new(8.0, 4.0));
+    let font = FontId::proportional(13.0);
+    let small = FontId::proportional(11.5);
+    let letter = d.root.trim_end_matches('\\');
+    p.text(r.left_top(), egui::Align2::LEFT_TOP, letter, FontId::proportional(14.0), token::TEXT);
+    let net = d.kind == win::DriveKind::Network;
+    // Leave room for "NN% used" on the right; long share paths are cut.
+    let name = elide(p, &drive_name(d), &font, r.width() - 30.0 - 80.0).unwrap_or_default();
+    p.text(
+        r.left_top() + Vec2::new(30.0, 0.0),
+        egui::Align2::LEFT_TOP,
+        name,
+        font,
+        if net { Color32::from_rgb(0x9f, 0xc4, 0xf0) } else { token::TEXT },
+    );
+    let bar = Rect::from_min_size(r.left_bottom() - Vec2::new(-30.0, 7.0), Vec2::new(r.width() - 30.0 - 170.0, 6.0));
+    match &d.info {
+        Some(v) if v.total > 0 => {
+            let frac = (v.used() as f32 / v.total as f32).clamp(0.0, 1.0);
+            p.rect_filled(bar, CornerRadius::same(2), Color32::from_white_alpha(22));
+            let fill = if frac > 0.9 { Color32::from_rgb(0xe0, 0x6a, 0x5a) } else { ACCENT.gamma_multiply(0.85) };
+            p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), CornerRadius::same(2), fill);
+            p.text(
+                r.right_bottom(),
+                egui::Align2::RIGHT_BOTTOM,
+                format!("{} free of {}", bytes(v.free), bytes(v.total)),
+                small.clone(),
+                token::TEXT_DIM,
+            );
+            p.text(r.right_top(), egui::Align2::RIGHT_TOP, format!("{:.0}% used", frac * 100.0), small, token::TEXT_DIM);
+        }
+        _ => {
+            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, "not responding", small, Color32::from_rgb(0xe0, 0x6a, 0x5a));
+        }
+    }
+    resp
 }

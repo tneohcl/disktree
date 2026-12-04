@@ -29,6 +29,9 @@ pub mod flags {
     pub const ERROR: u8 = 32;
     /// Synthetic node made by the scanner (orphans bucket, unscanned space...).
     pub const SYNTHETIC: u8 = 64;
+    /// Removed after the scan (sent to the Recycle Bin); kept in the arena
+    /// but detached from its parent and left out of every summary.
+    pub const DELETED: u8 = 128;
 }
 
 /// One file or directory.
@@ -178,6 +181,50 @@ impl Tree {
         &self.children[n.children_start as usize..(n.children_start + n.children_len) as usize]
     }
 
+    /// Take `n` and everything under it out of the tree after it was deleted
+    /// on disk: detach it from its parent and subtract its totals from every
+    /// ancestor. The root cannot be removed.
+    pub fn remove(&mut self, n: u32) -> bool {
+        if n == self.root || n as usize >= self.nodes.len() || self.nodes[n as usize].has(flags::DELETED) {
+            return false;
+        }
+        let parent = self.nodes[n as usize].parent;
+        if parent == NONE {
+            return false;
+        }
+        // Detach from the parent's (sorted) child slice.
+        let (start, len) = {
+            let p = &self.nodes[parent as usize];
+            (p.children_start as usize, p.children_len as usize)
+        };
+        let slice = &mut self.children[start..start + len];
+        let Some(pos) = slice.iter().position(|&c| c == n) else { return false };
+        slice[pos..].rotate_left(1);
+        self.nodes[parent as usize].children_len -= 1;
+        // Subtract from every ancestor.
+        let nd = self.nodes[n as usize].clone();
+        let dirs = nd.t_dirs + u64::from(nd.is_dir() && !nd.has(flags::SYNTHETIC));
+        let mut cur = parent;
+        while cur != NONE {
+            let a = &mut self.nodes[cur as usize];
+            a.t_size -= nd.t_size;
+            a.t_alloc -= nd.t_alloc;
+            a.t_files -= nd.t_files;
+            a.t_dirs -= dirs;
+            if cur == self.root {
+                break;
+            }
+            cur = a.parent;
+        }
+        // Mark the subtree.
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            self.nodes[x as usize].flags |= flags::DELETED;
+            stack.extend_from_slice(self.children(x));
+        }
+        true
+    }
+
     pub fn ext_name(&self, i: u32) -> &str {
         &self.exts[self.nodes[i as usize].ext as usize]
     }
@@ -228,7 +275,7 @@ impl Tree {
         let mut files: Vec<u32> = (0..self.nodes.len() as u32)
             .filter(|&i| {
                 let nd = &self.nodes[i as usize];
-                !nd.is_dir() && !nd.has(flags::LINK_DUP) && !nd.has(flags::SYNTHETIC)
+                !nd.is_dir() && !nd.has(flags::LINK_DUP) && !nd.has(flags::SYNTHETIC) && !nd.has(flags::DELETED)
             })
             .collect();
         if files.len() > n {
@@ -244,7 +291,7 @@ impl Tree {
         let mut stats: Vec<ExtStat> =
             (0..self.exts.len() as u32).map(|e| ExtStat { ext: e, ..Default::default() }).collect();
         for nd in &self.nodes {
-            if nd.is_dir() || nd.has(flags::SYNTHETIC) {
+            if nd.is_dir() || nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
                 continue;
             }
             let s = &mut stats[nd.ext as usize];

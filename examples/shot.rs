@@ -5,6 +5,7 @@
 
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -31,6 +32,18 @@ fn main() {
     let img = harness.render().expect("render");
     img.save(&out).expect("save png");
     println!("saved {out} ({}x{})", img.width(), img.height());
+
+    // Optional: open the drive picker and save that too.
+    if a.get(6).map(|s| s == "drives").unwrap_or(false) {
+        harness.get_by_label("Drive").click();
+        harness.run_steps(4);
+        std::thread::sleep(Duration::from_secs(2));
+        harness.run_steps(4);
+        let img = harness.render().expect("render");
+        let p = out.replace(".png", "_drives.png");
+        img.save(&p).expect("save");
+        println!("saved {p}");
+    }
 
     // Optional: maximize / drag a splitter / restore, saving each state.
     if a.get(6).map(|s| s == "resize").unwrap_or(false) {

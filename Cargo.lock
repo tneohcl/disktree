@@ -774,6 +774,7 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "image",
+ "raw-window-handle",
  "rayon",
  "tempfile",
  "windows 0.101.0",

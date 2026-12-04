@@ -1,6 +1,6 @@
 # disktree
 
-A fast, **read-only** disk space analyser for Windows, written in Rust.
+A fast disk space analyser for Windows, written in Rust. Scanning only reads.
 Point it at a drive and see within seconds what takes up the space.
 
 - **Folder tree:** sortable by name, size, size on disk, file count and last modified, with "% of parent" bars.
@@ -10,9 +10,25 @@ Point it at a drive and see within seconds what takes up the space.
   Hover brightens a tile and outlines its folder; the selection has a cyan outline.
   Click a tile to select it, double-click to zoom in, use the breadcrumb or **Up** to zoom out.
 - **Largest files** and **By file type** lists.
-- **Show in Explorer** and **Copy path** on every item: right-click it, or press Ctrl+C for the selection.
+- **Drive picker:** local and mapped network drives, each with its label, the share it points at, how full it is and the free space. You can also type a folder or a `\server\share` path.
+- **Right-click** opens the Windows Explorer menu for the item (Open with, Send to, Properties, ...), plus "show in treemap" and "copy path".
+- **Delete:** <kbd>Delete</kbd> moves the selection to the Recycle Bin and <kbd>Shift</kbd>+<kbd>Delete</kbd> deletes it permanently, each after a confirmation dialog. Network drives have no Recycle Bin, so deletes there are always permanent, and the dialog says so. The scanned root, Windows system files and "not scanned" placeholders cannot be deleted. Deleted items leave the tree and the totals at once; anything deleted from the Windows menu leaves once it is gone from disk.
 
-disktree never deletes, moves or changes anything.
+### Keyboard
+
+| Key | Does |
+|---|---|
+| Up / Down, Page Up / Page Down, Home / End | Move through the folder tree |
+| Right | Expand a folder, then step into it |
+| Left | Collapse a folder, then go to its parent |
+| Space | Expand or collapse |
+| Enter | Zoom the treemap into the folder (a file: its folder) |
+| Backspace, Alt+Up | Zoom the treemap out one level |
+| Delete / Shift+Delete | Recycle Bin / permanent, after confirming |
+| Shift+F10 | Windows menu for the selection |
+| Ctrl+C / Ctrl+E | Copy path / show in Explorer |
+| Ctrl+L | Edit the path box |
+| F5 | Scan again |
 
 ## Speed: two scanners
 
@@ -59,7 +75,8 @@ cargo build --release
 .\target\release\disktree.exe C:          # window, scans C: at start
 .\target\release\disktree-cli.exe C:      # console summary
 .\target\release\disktree-cli.exe D:\_DEV --walk --top 20
-.	argetelease\disktree-cli.exe C: --quick       # walk without stream queries
+.	arget
+elease\disktree-cli.exe C: --quick       # walk without stream queries
 ```
 
 Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binaries have no runtime dependencies.
@@ -76,6 +93,7 @@ cargo test --release
 | `tests/links.rs` | Hard links counted once (builder and real walk on a scratch folder). Junctions and directory symlinks are listed but not followed, including a junction loop. Known sizes and counts. |
 | `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Gaps and title strips, "smaller items" and folder-own-bytes blocks that add up to the parent, single-child folder chains, hit testing and the tile cap. |
 | `tests/streams.rs` | On a real NTFS scratch folder: a 10-byte file with a 1 MiB alternate stream and a hard link (counted once), a folder stream, and sparse and compressed files. Expected values come from `GetCompressedFileSizeW`. If the scratch folder is not NTFS, it prints SKIPPED instead of passing. |
+| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), and Shift+Delete of a scratch folder (gone on disk and from the totals). |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
@@ -97,7 +115,10 @@ src/ui/          egui window (app.rs) and colours
 src/bin/disktree-cli.rs
 ```
 
-## Not in v1
+## Network drives
 
-- Network and USB drives.
-- Delete. If it is added later it will send items to the Recycle Bin, and only after you confirm.
+Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, and one with 180k items about 3 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
+
+## Not done
+
+- USB / removable drives are not in the drive list (type their path instead).
