@@ -267,3 +267,100 @@ fn windows_menu_follows_the_delete_rules() {
     assert_eq!(h.state().menu_guarded(), Some(true), "while a delete runs");
     wait(&mut h);
 }
+
+mod after_a_windows_command {
+    use super::*;
+    use disktree::ui::app::Probe;
+
+    fn setup(probe: impl Fn(&str) -> Probe + Send + Sync + 'static) -> (tempfile::TempDir, Harness<'static, DiskTreeApp>, String) {
+        let d = fixture();
+        let root = d.path().to_str().unwrap().to_string();
+        let mut h = app(&root);
+        h.state_mut().set_probe(probe, Duration::from_millis(300));
+        key(&mut h, Key::End, Modifiers::NONE); // "small"
+        (d, h, root)
+    }
+
+    fn run(h: &mut Harness<'static, DiskTreeApp>, verb: &str) {
+        let ctx = h.ctx.clone();
+        h.state_mut().after_windows_command(&ctx, verb);
+        let start = Instant::now();
+        while h.state().is_watching() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn deleted_and_not_found_leaves_the_tree() {
+        let (_d, mut h, root) = setup(|_| Probe::Missing);
+        let before = h.state().root_files();
+        run(&mut h, "delete");
+        assert_eq!(h.state().root_files(), before - 1);
+        assert_eq!(sel(&h), format!("{root}\\"));
+    }
+
+    #[test]
+    fn access_denied_or_network_down_keeps_the_item() {
+        let (_d, mut h, root) = setup(|_| Probe::Failed("Access is denied. (os error 5)".into()));
+        let before = h.state().root_files();
+        run(&mut h, "delete");
+        assert_eq!(h.state().root_files(), before, "an error is not proof of deletion");
+        assert_eq!(sel(&h), format!("{root}\\small"));
+        assert!(h.state().notice().unwrap().contains("Couldn't check"));
+    }
+
+    #[test]
+    fn a_share_that_drops_for_a_moment_then_answers_keeps_the_item() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let (_d, mut h, _root) = setup(move |_| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                Probe::Failed("The network name cannot be found. (os error 67)".into())
+            } else {
+                Probe::Present
+            }
+        });
+        let before = h.state().root_files();
+        run(&mut h, "properties");
+        assert_eq!(h.state().root_files(), before);
+        assert_eq!(h.state().notice(), None);
+    }
+
+    #[test]
+    fn renamed_or_moved_is_not_counted_as_deleted() {
+        let (_d, mut h, _root) = setup(|_| Probe::Missing);
+        let before = h.state().root_files();
+        run(&mut h, "rename");
+        assert_eq!(h.state().root_files(), before, "the data still exists somewhere");
+        assert!(h.state().notice().unwrap().contains("F5"));
+    }
+
+    #[test]
+    fn an_answer_after_a_rescan_is_dropped() {
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("x.bin"), vec![1u8; 10]).unwrap();
+        let (_d, mut h, _root) = setup(|_| {
+            std::thread::sleep(Duration::from_millis(200));
+            Probe::Missing
+        });
+        let ctx = h.ctx.clone();
+        h.state_mut().after_windows_command(&ctx, "delete");
+        h.state_mut().install_scan_now(other.path().to_str().unwrap());
+        let files = h.state().root_files();
+        std::thread::sleep(Duration::from_millis(400));
+        h.run_steps(4);
+        assert!(!h.state().is_watching());
+        assert_eq!(h.state().root_files(), files);
+    }
+
+    #[test]
+    fn probe_of_real_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().to_str().unwrap();
+        assert_eq!(disktree::ui::app::probe_path(p), Probe::Present);
+        assert_eq!(disktree::ui::app::probe_path(&format!("{p}\\nope")), Probe::Missing);
+        assert_eq!(disktree::ui::app::probe_path(&format!("{p}\\nope\\deeper")), Probe::Missing, "path not found too");
+    }
+}

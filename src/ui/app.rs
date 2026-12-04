@@ -43,6 +43,37 @@ struct Running {
     path: String,
 }
 
+/// What a check of a path on disk found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Present,
+    /// Windows says it does not exist (file or path not found).
+    Missing,
+    /// Could not tell: access denied, network down, ...
+    Failed(String),
+}
+
+/// Look at `path` without following links.
+pub fn probe_path(path: &str) -> Probe {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Probe::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
+        Err(e) => Probe::Failed(e.to_string()),
+    }
+}
+
+type ProbeFn = Arc<dyn Fn(&str) -> Probe + Send + Sync>;
+
+/// After a Windows menu command: a worker watches whether the item left
+/// its path.
+struct Watch {
+    tree_id: u64,
+    node: u32,
+    path: String,
+    verb: String,
+    rx: crossbeam_channel::Receiver<Probe>,
+}
+
 /// A delete running on a worker thread.
 struct Deleting {
     /// The tree `node` belongs to (see `DiskTreeApp::tree_id`).
@@ -65,9 +96,11 @@ pub struct DiskTreeApp {
     /// Item waiting for confirmation before it is deleted (node, permanent).
     delete_ask: Option<(u32, bool)>,
     deleting: Option<Deleting>,
-    /// After a Windows menu command: drop the item from the tree once it is
-    /// gone from disk (node, path, since).
-    watch_gone: Option<(u32, String, Instant, u64)>,
+    /// After a Windows menu command: see whether the item left its path.
+    watch: Option<Watch>,
+    /// How the watcher checks a path, and for how long (tests replace these).
+    probe: ProbeFn,
+    watch_limit: Duration,
     /// Counts installed trees. Node ids belong to one tree, so work started
     /// on one tree (a delete, a menu command) carries its id and is not
     /// applied to a newer tree.
@@ -143,7 +176,9 @@ impl DiskTreeApp {
             menu_req: None,
             delete_ask: None,
             deleting: None,
-            watch_gone: None,
+            watch: None,
+            probe: Arc::new(probe_path),
+            watch_limit: Duration::from_secs(30),
             tree_id: 0,
             delete_delay: Duration::ZERO,
             prev_mods: egui::Modifiers::NONE,
@@ -240,6 +275,26 @@ impl DiskTreeApp {
             return None;
         }
         Some(self.delete_blocked(self.selected).is_some())
+    }
+
+    /// Tests only: replace how the post-command watcher checks paths.
+    #[doc(hidden)]
+    pub fn set_probe(&mut self, probe: impl Fn(&str) -> Probe + Send + Sync + 'static, limit: Duration) {
+        self.probe = Arc::new(probe);
+        self.watch_limit = limit;
+    }
+
+    /// Tests only: act as if Windows command `verb` just ran on the selection.
+    #[doc(hidden)]
+    pub fn after_windows_command(&mut self, ctx: &egui::Context, verb: &str) {
+        if let Some(t) = &self.tree {
+            let path = t.path(self.selected);
+            self.start_watch(ctx, self.selected, path, verb.to_string());
+        }
+    }
+
+    pub fn is_watching(&self) -> bool {
+        self.watch.is_some()
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -584,8 +639,9 @@ impl DiskTreeApp {
                     }
                     Ok(false) => self.notice = Some(("Delete cancelled.".into(), false)),
                     Err(e) => {
-                        let gone = !std::path::Path::new(&d.path).exists();
-                        if gone {
+                        // Only a confirmed "not found" means it is gone; access
+                        // denied or a dropped network link do not.
+                        if probe_path(&d.path) == Probe::Missing {
                             self.forget(d.node);
                         }
                         self.notice = Some((format!("{e}. Part of it may be deleted: rescan to see what is left."), true));
@@ -646,31 +702,58 @@ impl DiskTreeApp {
                 self.picked = None;
             }
             Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
-            Ok(crate::shellmenu::Pick::Shell { .. }) => {
-                // Delete, cut, rename and the like: notice when it is gone.
-                self.watch_gone = Some((n, path, Instant::now(), self.tree_id));
-            }
+            Ok(crate::shellmenu::Pick::Shell { verb }) => self.start_watch(ctx, n, path, verb),
             Ok(_) => {}
             Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
         }
     }
 
+    /// Watch `path` (node `n`) on a worker thread after Windows command
+    /// `verb` ran on it.
+    fn start_watch(&mut self, ctx: &egui::Context, n: u32, path: String, verb: String) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (probe, limit, p2, ctx2) = (self.probe.clone(), self.watch_limit, path.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("watch".into()).spawn(move || {
+            let start = Instant::now();
+            loop {
+                // Errors are retried: a share can drop for a moment. At the
+                // time limit, report what is seen then instead of guessing.
+                let now = probe(&p2);
+                if now == Probe::Missing || start.elapsed() >= limit {
+                    let _ = tx.send(now);
+                    ctx2.request_repaint();
+                    return;
+                }
+                std::thread::sleep((limit / 4).clamp(Duration::from_millis(10), Duration::from_millis(300)));
+            }
+        });
+        self.watch = Some(Watch { tree_id: self.tree_id, node: n, path, verb, rx });
+    }
+
     fn poll_watch(&mut self, ctx: &egui::Context) {
-        let Some((n, path, since, id)) = &self.watch_gone else { return };
-        if *id != self.tree_id {
-            self.watch_gone = None;
-            return;
-        }
-        let gone = std::fs::symlink_metadata(path).is_err();
-        if gone {
-            let (n, path) = (*n, path.clone());
-            self.watch_gone = None;
-            self.forget(n);
-            self.notice = Some((format!("Removed from disk: {path}"), false));
-        } else if since.elapsed() > Duration::from_secs(20) {
-            self.watch_gone = None;
-        } else {
+        let Some(w) = &self.watch else { return };
+        let Ok(found) = w.rx.try_recv() else {
             ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        };
+        let w = self.watch.take().unwrap();
+        if w.tree_id != self.tree_id {
+            return; // a newer scan replaced the tree
+        }
+        match found {
+            Probe::Missing if w.verb == "delete" => {
+                self.forget(w.node);
+                self.notice = Some((format!("Removed from disk: {}", w.path), false));
+            }
+            Probe::Missing => {
+                // Renamed or moved, not deleted: the data still exists, so
+                // the totals stay until a rescan shows where it went.
+                self.notice = Some((format!("{} is no longer at that path (renamed or moved?). Press F5 to rescan.", w.path), false));
+            }
+            Probe::Failed(e) => {
+                self.notice = Some((format!("Couldn't check {} after the Windows command: {e}. Press F5 to rescan.", w.path), true));
+            }
+            Probe::Present => {}
         }
     }
 
@@ -738,7 +821,7 @@ impl DiskTreeApp {
         // Anything aimed at the old tree's nodes is void now.
         self.delete_ask = None;
         self.menu_req = None;
-        self.watch_gone = None;
+        self.watch = None;
         self.apply_sort();
     }
 
