@@ -452,17 +452,28 @@ impl DiskTreeApp {
                             Weight::Size => percent(nd.t_size, pn.t_size),
                         }
                     };
-                    let r = ui.available_rect_before_wrap();
+                    // Paint inside the cell's current rect and allocate nothing, so
+                    // the content can never ask the column to grow.
+                    let r = ui.max_rect();
+                    const TEXT_W: f32 = 46.0;
                     let bar = Rect::from_min_size(
                         Pos2::new(r.min.x, r.center().y - 6.0),
-                        Vec2::new((r.width() - 44.0).max(10.0), 12.0),
+                        Vec2::new((r.width() - TEXT_W).max(0.0), 12.0),
                     );
-                    ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::from_gray(45));
-                    let mut fill = bar;
-                    fill.set_width(bar.width() * (p as f32 / 100.0).clamp(0.0, 1.0));
-                    ui.painter().rect_filled(fill, CornerRadius::same(2), ACCENT.gamma_multiply(0.75));
-                    ui.add_space(bar.width() + 4.0);
-                    ui.label(format!("{p:.1}%"));
+                    let painter = ui.painter_at(r);
+                    if bar.width() >= 8.0 {
+                        painter.rect_filled(bar, CornerRadius::same(2), Color32::from_gray(45));
+                        let mut fill = bar;
+                        fill.set_width(bar.width() * (p as f32 / 100.0).clamp(0.0, 1.0));
+                        painter.rect_filled(fill, CornerRadius::same(2), ACCENT.gamma_multiply(0.75));
+                    }
+                    painter.text(
+                        Pos2::new(r.max.x - 2.0, r.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{p:.1}%"),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
                 });
                 row.col(|ui| right(ui, &if nd.is_dir() { count(nd.t_files) } else { String::new() }));
                 row.col(|ui| {
