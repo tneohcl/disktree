@@ -113,6 +113,8 @@ pub struct Tile {
     pub rect: Rect,
     pub depth: u16,
     pub is_dir: bool,
+    /// Height of the title strip reserved at the top of a folder (0 = none).
+    pub header: f64,
 }
 
 /// Layout options.
@@ -126,11 +128,15 @@ pub struct LayoutOpts {
     pub pad: f64,
     /// Stop after this many tiles.
     pub max_tiles: usize,
+    /// Title strip height for folders below the root, when the folder is at
+    /// least header_min_w wide and 3 strips tall. 0 turns strips off.
+    pub header: f64,
+    pub header_min_w: f64,
 }
 
 impl Default for LayoutOpts {
     fn default() -> Self {
-        LayoutOpts { weight: Weight::Alloc, min_side: 2.0, pad: 1.5, max_tiles: 250_000 }
+        LayoutOpts { weight: Weight::Alloc, min_side: 2.0, pad: 2.0, max_tiles: 250_000, header: 15.0, header_min_w: 60.0 }
     }
 }
 
@@ -154,11 +160,18 @@ pub fn layout(tree: &Tree, root: u32, rect: Rect, opts: LayoutOpts) -> Vec<Tile>
             break;
         }
         let is_dir = tree.node(node).is_dir();
-        tiles.push(Tile { node, rect: r, depth, is_dir });
         if !is_dir {
+            tiles.push(Tile { node, rect: r, depth, is_dir, header: 0.0 });
             continue;
         }
-        let inner = if depth == 0 { r } else { r.inset(opts.pad) };
+        let mut inner = if depth == 0 { r } else { r.inset(opts.pad) };
+        let mut header = 0.0;
+        if depth > 0 && opts.header > 0.0 && inner.w >= opts.header_min_w && inner.h >= opts.header * 3.0 {
+            header = opts.header;
+            inner.y += header;
+            inner.h -= header;
+        }
+        tiles.push(Tile { node, rect: r, depth, is_dir, header });
         if inner.w < opts.min_side || inner.h < opts.min_side {
             continue;
         }

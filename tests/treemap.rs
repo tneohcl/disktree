@@ -87,7 +87,7 @@ fn nested_layout_keeps_children_inside_parents() {
     }
     let t = b.finish(ScanStats::default());
     let area = Rect::new(0.0, 0.0, 1200.0, 800.0);
-    let tiles = layout(&t, t.root, area, LayoutOpts { weight: Weight::Alloc, min_side: 0.5, pad: 1.0, max_tiles: 100_000 });
+    let tiles = layout(&t, t.root, area, LayoutOpts { weight: Weight::Alloc, min_side: 0.5, pad: 1.0, max_tiles: 100_000, header: 0.0, header_min_w: 0.0 });
     assert_eq!(tiles[0].node, t.root);
     assert_eq!(tiles.len(), t.nodes.len(), "every node is big enough to draw here");
     let rect_of = |n: u32| tiles.iter().find(|x| x.node == n).unwrap().rect;
@@ -106,6 +106,33 @@ fn nested_layout_keeps_children_inside_parents() {
     let f = files[0];
     let hit = hit_test(&tiles, f.rect.x + f.rect.w / 2.0, f.rect.y + f.rect.h / 2.0).unwrap();
     assert_eq!(hit.node, f.node);
+}
+
+#[test]
+fn folder_title_strips_keep_children_below_them() {
+    let mut b = TreeBuilder::new("X:\\");
+    let big = b.add(0, "big", Entry::dir());
+    let small = b.add(0, "small", Entry::dir());
+    for f in 0..10 {
+        b.add(big, &format!("f{f}"), Entry::file(0, 1000 + f));
+    }
+    b.add(small, "s", Entry::file(0, 1));
+    let t = b.finish(ScanStats::default());
+    let opts = LayoutOpts { header: 15.0, header_min_w: 60.0, min_side: 0.5, ..LayoutOpts::default() };
+    let tiles = layout(&t, t.root, Rect::new(0.0, 0.0, 800.0, 600.0), opts);
+    let tile = |n: u32| *tiles.iter().find(|x| x.node == n).unwrap();
+    assert_eq!(tile(t.root).header, 0.0, "the root has no strip");
+    let bt = tile(big);
+    assert_eq!(bt.header, 15.0);
+    for &c in t.children(big) {
+        let ct = tile(c);
+        assert!(ct.rect.y >= bt.rect.y + opts.pad + bt.header - 1e-6, "child overlaps the title strip");
+        assert!(inside(&ct.rect, &bt.rect));
+    }
+    // Too small for a strip: no space is taken.
+    if let Some(st) = tiles.iter().find(|x| x.node == small) {
+        assert_eq!(st.header, 0.0);
+    }
 }
 
 #[test]

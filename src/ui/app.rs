@@ -1,4 +1,4 @@
-use super::colors::{Kind, dir_color, ext_color};
+use super::colors::{Kind, ext_color};
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
 use crate::scan::{Progress, ScanRequest, counted_alloc, normalise, scan};
@@ -64,6 +64,7 @@ pub struct DiskTreeApp {
     largest: Vec<u32>,
     types: Vec<ExtStat>,
     ext_colors: Vec<Color32>,
+    avg_colors: Vec<Color32>,
     side: SideTab,
 }
 
@@ -98,6 +99,7 @@ impl DiskTreeApp {
             largest: Vec::new(),
             types: Vec::new(),
             ext_colors: Vec::new(),
+            avg_colors: Vec::new(),
             side: SideTab::Largest,
         };
         if initial.is_some() {
@@ -144,6 +146,7 @@ impl DiskTreeApp {
 
     fn install(&mut self, tree: Tree) {
         self.ext_colors = tree.exts.iter().map(|e| ext_color(e)).collect();
+        self.avg_colors = average_colors(&tree, &self.ext_colors);
         self.largest = tree.largest_files(1000, self.weight == Weight::Alloc);
         self.types = tree.ext_summary();
         self.expanded.clear();
@@ -589,41 +592,70 @@ impl DiskTreeApp {
             );
             self.tiles_key = key;
         }
-        painter.rect_filled(area, CornerRadius::ZERO, Color32::from_gray(18));
+        painter.rect_filled(area, CornerRadius::ZERO, Color32::from_gray(8));
+        // One mesh for every tile, in layout order (folders under their contents):
+        // far cheaper than one shape per tile.
+        let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices(self.tiles.len() * 5);
+        mesh.reserve_triangles(self.tiles.len() * 4);
+        let mut labels: Vec<(Rect, String, Color32)> = Vec::new();
+        let pad = LayoutOpts::default().pad as f32;
+        let show = |nd: &crate::model::Node| bytes(if self.weight == Weight::Alloc { nd.t_alloc } else { nd.t_size });
         for tile in &self.tiles {
             let r = to_rect(tile.rect);
+            let nd = t.node(tile.node);
             if tile.is_dir {
-                painter.rect_filled(r, CornerRadius::ZERO, dir_color(tile.depth));
+                if tile.depth == 0 {
+                    continue;
+                }
+                // Folders take a dark shade of the mix of what is inside them, so
+                // areas of small files still show what they are.
+                let avg = self.avg_colors.get(tile.node as usize).copied().unwrap_or(Color32::GRAY);
+                mesh.add_colored_rect(r, Color32::from_gray(6));
+                mesh.add_colored_rect(r.shrink(1.0), avg.lerp_to_gamma(Color32::BLACK, 0.62));
+                if tile.header > 0.0 {
+                    let strip = Rect::from_min_size(
+                        r.min + Vec2::splat(pad),
+                        Vec2::new(r.width() - 2.0 * pad, tile.header as f32 - 1.0),
+                    );
+                    mesh.add_colored_rect(strip, avg.lerp_to_gamma(Color32::BLACK, 0.38));
+                    if strip.width() > 40.0 {
+                        labels.push((strip, format!("{}  {}", t.name(tile.node), show(nd)), Color32::from_gray(235)));
+                    }
+                }
             } else {
                 let c = tree_ext_color_cached(&self.ext_colors, t, tile.node);
-                painter.rect_filled(r.shrink(0.5), CornerRadius::ZERO, c);
-                if r.width() > 6.0 && r.height() > 6.0 {
-                    // A light top-left edge and darker bottom-right edge give each tile some depth.
-                    painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, c.gamma_multiply(1.25)));
-                    painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(90)));
-                    painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(90)));
+                let q = r.shrink(0.5);
+                if q.width() < 4.0 || q.height() < 4.0 {
+                    mesh.add_colored_rect(q, c);
+                } else {
+                    cushion(&mut mesh, q, c);
+                }
+                if r.width() > 70.0 && r.height() > 18.0 {
+                    labels.push((r.shrink(2.0), format!("{}  {}", t.name(tile.node), show(nd)), Color32::from_black_alpha(230)));
                 }
             }
-            // Label the bigger tiles.
-            if r.width() > 70.0 && r.height() > 18.0 && (tile.depth <= 2 || !tile.is_dir) {
-                let nd = t.node(tile.node);
-                let txt = format!("{}  {}", t.name(tile.node), bytes(if self.weight == Weight::Alloc { nd.t_alloc } else { nd.t_size }));
-                let col = if tile.is_dir { Color32::from_gray(210) } else { Color32::from_black_alpha(220) };
-                painter.with_clip_rect(r.shrink(2.0)).text(
-                    r.left_top() + Vec2::new(4.0, 2.0),
-                    egui::Align2::LEFT_TOP,
-                    txt,
-                    FontId::proportional(11.0),
-                    col,
-                );
-            }
         }
-        // Selection and hover outlines.
+        painter.add(egui::Shape::mesh(mesh));
+        for (r, txt, col) in labels {
+            painter.with_clip_rect(r).text(
+                Pos2::new(r.min.x + 4.0, r.center().y.min(r.min.y + 8.0)),
+                egui::Align2::LEFT_CENTER,
+                txt,
+                FontId::proportional(11.0),
+                col,
+            );
+        }
+        // Hover: outline the tile and, faintly, the folder it is in.
         let hover_pos = resp.hover_pos();
         self.hover = NONE;
         if let Some(p) = hover_pos {
             if let Some(tile) = treemap::hit_test(&self.tiles, p.x as f64, p.y as f64) {
                 self.hover = tile.node;
+                let parent = t.node(tile.node).parent;
+                if let Some(pt) = self.tiles.iter().find(|x| x.node == parent && x.depth > 0) {
+                    painter.rect_stroke(to_rect(pt.rect), CornerRadius::ZERO, Stroke::new(1.0, Color32::from_white_alpha(110)), StrokeKind::Inside);
+                }
                 painter.rect_stroke(to_rect(tile.rect), CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
             }
         }
@@ -796,6 +828,59 @@ fn tree_ext_color_cached(cache: &[Color32], t: &Tree, n: u32) -> Color32 {
         return Color32::from_rgb(0x6a, 0x5a, 0x30);
     }
     cache.get(nd.ext as usize).copied().unwrap_or(Color32::GRAY)
+}
+
+/// A "cushion": bright centre, darker edges, so every file reads as its own
+/// raised block even next to files of the same colour.
+fn cushion(mesh: &mut egui::Mesh, r: Rect, c: Color32) {
+    let base = mesh.vertices.len() as u32;
+    let hi = c.lerp_to_gamma(Color32::WHITE, 0.28);
+    let lo = c.lerp_to_gamma(Color32::BLACK, 0.42);
+    let lo_tl = c.lerp_to_gamma(Color32::BLACK, 0.18); // light comes from the top left
+    mesh.colored_vertex(r.center(), hi);
+    mesh.colored_vertex(r.left_top(), lo_tl);
+    mesh.colored_vertex(r.right_top(), lo);
+    mesh.colored_vertex(r.right_bottom(), lo.lerp_to_gamma(Color32::BLACK, 0.2));
+    mesh.colored_vertex(r.left_bottom(), lo);
+    for k in 0..4 {
+        mesh.add_triangle(base, base + 1 + k, base + 1 + (k + 1) % 4);
+    }
+}
+
+/// Size-weighted average colour of everything under each node.
+fn average_colors(t: &Tree, ext_colors: &[Color32]) -> Vec<Color32> {
+    let n = t.nodes.len();
+    let mut acc = vec![[0f32; 4]; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack = vec![t.root];
+    while let Some(i) = stack.pop() {
+        order.push(i);
+        stack.extend_from_slice(t.children(i));
+    }
+    for &i in order.iter().rev() {
+        let nd = t.node(i);
+        if !nd.is_dir() {
+            let w = nd.t_alloc.max(1) as f32;
+            let c = tree_ext_color_cached(ext_colors, t, i);
+            acc[i as usize] = [c.r() as f32 * w, c.g() as f32 * w, c.b() as f32 * w, w];
+        }
+        if i != t.root && nd.parent != NONE {
+            let a = acc[i as usize];
+            let p = &mut acc[nd.parent as usize];
+            for k in 0..4 {
+                p[k] += a[k];
+            }
+        }
+    }
+    acc.iter()
+        .map(|a| {
+            if a[3] <= 0.0 {
+                Color32::from_gray(90)
+            } else {
+                Color32::from_rgb((a[0] / a[3]) as u8, (a[1] / a[3]) as u8, (a[2] / a[3]) as u8)
+            }
+        })
+        .collect()
 }
 
 fn to_rect(r: TRect) -> Rect {

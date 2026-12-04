@@ -69,7 +69,7 @@ impl Kind {
 
     pub fn color(self) -> Color32 {
         let (h, s, v) = self.base();
-        Hsva::new(h, s, v, 1.0).into()
+        Hsva::new(h, vivid(s), v, 1.0).into()
     }
 }
 
@@ -99,6 +99,11 @@ pub fn kind_of(ext: &str) -> Kind {
     }
 }
 
+/// Stronger saturation so files stand out from the dark folder frames.
+fn vivid(s: f32) -> f32 {
+    (s * 1.25).min(0.9)
+}
+
 fn hash(s: &str) -> u32 {
     // FNV-1a
     let mut h: u32 = 0x811c_9dc5;
@@ -115,7 +120,7 @@ pub fn ext_color(ext: &str) -> Color32 {
     let k = hash(ext);
     let dv = ((k & 0xFF) as f32 / 255.0 - 0.5) * 0.22;
     let dh = (((k >> 8) & 0xFF) as f32 / 255.0 - 0.5) * 0.05;
-    Hsva::new((h + dh).rem_euclid(1.0), s, (v + dv).clamp(0.35, 1.0), 1.0).into()
+    Hsva::new((h + dh).rem_euclid(1.0), vivid(s), (v + dv).clamp(0.45, 1.0), 1.0).into()
 }
 
 /// Background for folder frames, darker as they nest deeper.
