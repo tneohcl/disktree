@@ -66,6 +66,8 @@ pub struct DiskTreeApp {
     /// After a Windows menu command: drop the item from the tree once it is
     /// gone from disk (node, path, since).
     watch_gone: Option<(u32, String, Instant)>,
+    /// Modifier keys at the end of the previous frame (see `keyboard`).
+    prev_mods: egui::Modifiers,
     /// Last result of a delete or menu command, shown in the status bar.
     notice: Option<(String, bool)>,
     /// Rows that fit in the tree view (Page Up / Page Down step).
@@ -134,6 +136,7 @@ impl DiskTreeApp {
             delete_ask: None,
             deleting: None,
             watch_gone: None,
+            prev_mods: egui::Modifiers::NONE,
             notice: None,
             tree_page: 20,
             scroll_align: Some(Align::Center),
@@ -249,6 +252,15 @@ impl DiskTreeApp {
     /// Keyboard control of the folder tree and the map. Off while a text box
     /// has the keyboard or a dialog is open.
     fn keyboard(&mut self, ctx: &egui::Context) {
+        // Modifiers as they stood when this frame's events began: Windows can
+        // deliver Shift down, "cut", Shift up all in one frame, so the frame's
+        // final state is not what was held at the moment of the key.
+        let start = self.prev_mods;
+        self.prev_mods = ctx.input(|i| i.modifiers);
+        self.keyboard_events(ctx, start);
+    }
+
+    fn keyboard_events(&mut self, ctx: &egui::Context, start_mods: egui::Modifiers) {
         use egui::Modifiers as M;
         if ctx.egui_wants_keyboard_input() || self.delete_ask.is_some() || egui::Popup::is_any_open(ctx) {
             return;
@@ -268,17 +280,27 @@ impl DiskTreeApp {
         if self.rows_dirty {
             self.rebuild_rows();
         }
-        // On Windows the window layer turns Shift+Delete into "cut" and
-        // Ctrl+C / Ctrl+Insert into "copy" before any key event is seen, so
-        // those arrive as clipboard commands, not keys.
-        let (cut, copy, shift) = ctx.input_mut(|i| {
-            let cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
-            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+        // On Windows the window layer turns Shift+Delete (and Ctrl+X) into
+        // "cut" and Ctrl+C / Ctrl+Insert into "copy" before any key event is
+        // seen. Read the modifiers held at the moment of each "cut", in event
+        // order: Shift without Ctrl is Shift+Delete; Ctrl+X never deletes.
+        let (shift_delete, copy) = ctx.input_mut(|i| {
+            let mut mods = start_mods;
+            let (mut del, mut copy) = (false, false);
+            for e in &i.events {
+                match e {
+                    egui::Event::ModifiersChanged(m) => mods = *m,
+                    egui::Event::Key { modifiers, .. } => mods = *modifiers,
+                    egui::Event::Cut => del |= mods.shift && !mods.command && !mods.alt,
+                    egui::Event::Copy => copy = true,
+                    _ => {}
+                }
+            }
             i.events.retain(|e| !matches!(e, egui::Event::Cut | egui::Event::Copy));
-            (cut, copy, i.modifiers.shift)
+            (del, copy)
         });
         if self.selected != NONE {
-            if cut && shift {
+            if shift_delete {
                 self.ask_delete(self.selected, true);
                 return;
             }

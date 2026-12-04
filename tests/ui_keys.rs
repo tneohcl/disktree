@@ -149,3 +149,57 @@ fn map_pane_keeps_its_height_frame_after_frame() {
     assert!((after - top).abs() < 0.5, "map top moved from {top} to {after}");
     assert!((h.state().pane_fractions().0 - 0.48).abs() < 0.01);
 }
+
+/// Put events into the next frame exactly as given (one frame, in order).
+fn frame(h: &mut Harness<'static, DiskTreeApp>, events: Vec<egui::Event>) {
+    h.input_mut().events.extend(events);
+    h.run_steps(2);
+}
+
+#[test]
+fn fast_shift_delete_in_one_frame_still_asks() {
+    use egui::Event::{Cut, ModifiersChanged as Mods};
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::End, Modifiers::NONE);
+    let small = Some((format!("{root}\\small"), true));
+    // Shift down, cut, Shift up, all before the frame runs.
+    frame(&mut h, vec![Mods(Modifiers::SHIFT), Cut, Mods(Modifiers::NONE)]);
+    assert_eq!(h.state().delete_pending(), small, "released before the frame");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    // Shift still held.
+    frame(&mut h, vec![Mods(Modifiers::SHIFT), Cut]);
+    assert_eq!(h.state().delete_pending(), small, "held");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    frame(&mut h, vec![Mods(Modifiers::NONE)]);
+    // Shift pressed in one frame, the key in the next.
+    frame(&mut h, vec![Mods(Modifiers::SHIFT)]);
+    frame(&mut h, vec![Cut, Mods(Modifiers::NONE)]);
+    assert_eq!(h.state().delete_pending(), small, "Shift from the previous frame");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    // Ctrl+X is also "cut" and must never delete, nor Ctrl+Shift+X.
+    frame(&mut h, vec![Mods(Modifiers::COMMAND), Cut, Mods(Modifiers::NONE)]);
+    assert_eq!(h.state().delete_pending(), None, "Ctrl+X");
+    frame(&mut h, vec![Mods(Modifiers::COMMAND | Modifiers::SHIFT), Cut, Mods(Modifiers::NONE)]);
+    assert_eq!(h.state().delete_pending(), None, "Ctrl+Shift+X");
+    // Shift released in an earlier frame: a plain cut is not Shift+Delete.
+    frame(&mut h, vec![Mods(Modifiers::SHIFT)]);
+    frame(&mut h, vec![Mods(Modifiers::NONE)]);
+    frame(&mut h, vec![Cut]);
+    assert_eq!(h.state().delete_pending(), None, "Shift already up");
+    assert!(d.path().join("small").exists());
+}
+
+#[test]
+fn cut_in_the_path_box_is_not_a_delete() {
+    use egui::Event::{Cut, ModifiersChanged as Mods};
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::End, Modifiers::NONE);
+    key(&mut h, Key::L, Modifiers::COMMAND); // focus the path box
+    frame(&mut h, vec![Mods(Modifiers::SHIFT), Cut, Mods(Modifiers::NONE)]);
+    assert_eq!(h.state().delete_pending(), None, "the text box gets the cut");
+    assert!(d.path().join("small").exists());
+}
