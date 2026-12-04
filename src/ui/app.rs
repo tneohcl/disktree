@@ -230,6 +230,18 @@ impl DiskTreeApp {
         self.install(tree);
     }
 
+    /// Tests only: for the selected item, whether its Windows menu would be
+    /// guarded (no Delete / Cut / Rename), or None if no menu opens for it.
+    #[doc(hidden)]
+    pub fn menu_guarded(&self) -> Option<bool> {
+        let t = self.tree.as_ref()?;
+        let nd = t.node(self.selected);
+        if nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
+            return None;
+        }
+        Some(self.delete_blocked(self.selected).is_some())
+    }
+
     pub fn is_scanning(&self) -> bool {
         self.running.is_some()
     }
@@ -621,7 +633,14 @@ impl DiskTreeApp {
         ];
         let extended = ctx.input(|i| i.modifiers.shift);
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-        match crate::shellmenu::show(hwnd, &path, &extra, extended) {
+        // The same rules as Delete in the app: no deleting, cutting or
+        // renaming of what disktree would refuse to delete.
+        let blocked = self.delete_blocked(n);
+        match crate::shellmenu::show(hwnd, &path, &extra, extended, blocked.is_some()) {
+            Ok(crate::shellmenu::Pick::Refused { verb }) => {
+                let why = blocked.unwrap_or("it is protected");
+                self.notice = Some((format!("Can't {verb} {}: {why}.", t.name(n)), true));
+            }
             Ok(crate::shellmenu::Pick::Own(1)) => {
                 self.set_focus(n);
                 self.picked = None;

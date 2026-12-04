@@ -252,3 +252,18 @@ fn a_delete_finishing_after_a_new_scan_leaves_the_new_tree_alone() {
     assert_eq!(h.state().selected_path(), Some(format!("{}\\", other.path().to_str().unwrap())));
     assert!(h.state().notice().unwrap_or_default().contains("F5"), "{:?}", h.state().notice());
 }
+
+#[test]
+fn windows_menu_follows_the_delete_rules() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    assert_eq!(h.state().menu_guarded(), Some(true), "the scanned root: no Delete / Cut / Rename");
+    key(&mut h, Key::End, Modifiers::NONE);
+    assert_eq!(h.state().menu_guarded(), Some(false), "an ordinary folder keeps them");
+    slow_delete_of_small(&mut h);
+    key(&mut h, Key::Home, Modifiers::NONE);
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.state().menu_guarded(), Some(true), "while a delete runs");
+    wait(&mut h);
+}
