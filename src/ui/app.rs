@@ -2170,7 +2170,10 @@ impl eframe::App for DiskTreeApp {
         let dragging = ctx.input(|i| i.pointer.primary_down());
         let map_h = (avail.y * self.map_frac).clamp(MIN_MAP_H, (avail.y - MIN_TREE_H).max(MIN_MAP_H));
         let mut map_panel = egui::Panel::bottom("treemap").resizable(true).min_size(MIN_MAP_H).max_size((avail.y - MIN_TREE_H).max(MIN_MAP_H));
-        if resized {
+        // Outside a splitter drag the pane is pinned to its share every
+        // frame: egui rounds panel sizes to physical pixels, and at 150%
+        // scaling that rounding made the map creep a little on each repaint.
+        if resized || !dragging {
             map_panel = map_panel.exact_size(map_h);
         } else {
             map_panel = map_panel.default_size(map_h);
@@ -2181,7 +2184,7 @@ impl eframe::App for DiskTreeApp {
         self.map_top = mr.response.rect.min.y;
         // The panel's outer height is the space it took from the window.
         let got_h = avail.y - ui.available_height();
-        if dragging && !resized && avail.y > 0.0 && (got_h - map_h).abs() > 0.5 {
+        if dragging && !resized && avail.y > 0.0 && (got_h - map_h).abs() > 1.5 {
             self.map_frac = (got_h / avail.y).clamp(0.1, 0.9);
         }
         let row_w = ui.available_width();
@@ -2190,7 +2193,7 @@ impl eframe::App for DiskTreeApp {
         }
         let side_w = (row_w * self.side_frac).clamp(MIN_SIDE_W, (row_w - MIN_TREE_W).max(MIN_SIDE_W));
         let mut side_panel = egui::Panel::right("side").resizable(true).min_size(MIN_SIDE_W).max_size((row_w - MIN_TREE_W).max(MIN_SIDE_W));
-        if resized {
+        if resized || !dragging {
             side_panel = side_panel.exact_size(side_w);
         } else {
             side_panel = side_panel.default_size(side_w);
@@ -2199,7 +2202,7 @@ impl eframe::App for DiskTreeApp {
             self.side_panel(ui);
         });
         let got_w = row_w - ui.available_width();
-        if dragging && !resized && row_w > 0.0 && (got_w - side_w).abs() > 0.5 {
+        if dragging && !resized && row_w > 0.0 && (got_w - side_w).abs() > 1.5 {
             self.side_frac = (got_w / row_w).clamp(0.1, 0.8);
         }
         egui::CentralPanel::default().show(ui, |ui| {

@@ -369,3 +369,48 @@ mod after_a_windows_command {
         assert_eq!(disktree::ui::app::probe_path(&format!("{p}\\nope\\deeper")), Probe::Missing, "path not found too");
     }
 }
+
+#[test]
+fn map_pane_keeps_its_height_while_the_pointer_moves_over_it() {
+    // At 150% scaling, where panel rounding made the map grow as the mouse
+    // moved over it (each move repaints).
+    let d = fixture();
+    let p = d.path().to_str().unwrap().to_string();
+    let mut h = Harness::builder()
+        .with_size([1360.0, 880.0])
+        .with_pixels_per_point(1.5)
+        .build_eframe(move |cc| DiskTreeApp::new(cc, Some(p.clone())));
+    wait(&mut h);
+    let top = h.state().map_top_edge();
+    let mut tops = Vec::new();
+    for k in 0..120 {
+        let x = 20.0 + (k % 50) as f32 * 22.0;
+        let y = top + 60.0 + (k % 7) as f32 * 30.0;
+        h.hover_at(egui::pos2(x, y));
+        h.step();
+        // Now and then long enough for a tooltip to open.
+        std::thread::sleep(Duration::from_millis(if k % 40 == 39 { 900 } else { 5 }));
+        h.step();
+        tops.push(h.state().map_top_edge());
+    }
+    h.run_steps(3);
+    let after = h.state().map_top_edge();
+    assert!((after - top).abs() < 0.5, "map top moved from {top} to {after}: {:?}", &tops[..20]);
+}
+
+#[test]
+fn map_pane_keeps_its_height_at_every_display_scale() {
+    let d = fixture();
+    for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let p = d.path().to_str().unwrap().to_string();
+        let mut h = Harness::builder()
+            .with_size([1360.0, 880.0])
+            .with_pixels_per_point(ppp)
+            .build_eframe(move |cc| DiskTreeApp::new(cc, Some(p.clone())));
+        wait(&mut h);
+        let top = h.state().map_top_edge();
+        h.run_steps(200);
+        let after = h.state().map_top_edge();
+        assert!((after - top).abs() < 0.5, "at {ppp}x the map top moved from {top} to {after}");
+    }
+}
