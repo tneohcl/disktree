@@ -42,6 +42,7 @@ pub struct DiskTreeApp {
     drives: Vec<String>,
     target: String,
     force_walk: bool,
+    quick_walk: bool,
     elevated: bool,
     running: Option<Running>,
     tree: Option<Tree>,
@@ -90,6 +91,7 @@ impl DiskTreeApp {
             drives,
             target,
             force_walk: false,
+            quick_walk: false,
             elevated: win::is_elevated(),
             running: None,
             tree: None,
@@ -139,7 +141,7 @@ impl DiskTreeApp {
         }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let req = ScanRequest { path: self.target.clone(), force_walk: self.force_walk };
+        let req = ScanRequest { path: self.target.clone(), force_walk: self.force_walk, skip_streams: self.quick_walk };
         let p2 = progress.clone();
         let ctx2 = ctx.clone();
         std::thread::Builder::new()
@@ -347,6 +349,12 @@ impl DiskTreeApp {
             if t.stats.errors > 0 {
                 ui.separator();
                 ui.label(format!("{} folders unreadable", count(t.stats.errors)));
+            }
+            if t.stats.stream_errors > 0 {
+                ui.separator();
+                ui.label(format!("{} items: streams unreadable", count(t.stats.stream_errors))).on_hover_text(
+                    "Their size on disk is the folder listing's figure, which leaves out alternate data streams.",
+                );
             }
             if let Some(n) = &t.stats.note {
                 ui.separator();

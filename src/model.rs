@@ -95,6 +95,9 @@ pub struct ScanStats {
     pub elapsed: Duration,
     /// Directories that could not be read.
     pub errors: u64,
+    /// Files whose streams could not be queried (walk only): their size on
+    /// disk is the directory entry's, which misses alternate data streams.
+    pub stream_errors: u64,
     /// Entries whose parent could not be found (MFT only).
     pub orphans: u64,
     /// Why the scanner fell back from MFT to a walk, if it did.
@@ -320,6 +323,11 @@ impl TreeBuilder {
     }
 
     /// Set the root's own values (e.g. its mtime or index size).
+    /// Add bytes to a node's own allocation (a folder's named streams).
+    pub fn add_alloc(&mut self, n: u32, alloc: u64) {
+        self.nodes[n as usize].alloc += alloc;
+    }
+
     pub fn set_root_entry(&mut self, e: Entry) {
         let r = &mut self.nodes[0];
         r.size = e.size;

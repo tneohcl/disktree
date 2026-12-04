@@ -33,6 +33,9 @@ pub struct ScanRequest {
     pub path: String,
     /// Skip the MFT reader even when it could be used.
     pub force_walk: bool,
+    /// Walk only: skip the per-file stream query (faster; alternate data
+    /// streams are then not counted, and the scan says so).
+    pub skip_streams: bool,
 }
 
 /// True for `C:`, `C:\`, `c:/`.
@@ -81,7 +84,14 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
         Some(t) => t,
         None => {
             progress.set_phase("walking folders");
-            let t = crate::walk::scan_walk(&path, progress)?;
+            let t = crate::walk::scan_walk_with(&path, progress, !req.skip_streams)?;
+            if req.skip_streams {
+                let n = "alternate data streams not counted (quick walk)";
+                note = Some(match note {
+                    Some(o) => format!("{o}; {n}"),
+                    None => n.to_string(),
+                });
+            }
             // Make the space the walk could not see visible instead of hiding it.
             match &vol {
                 Some(v) if v.used() > t.node(t.root).t_alloc => {

@@ -16,9 +16,11 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--walk" => req.force_walk = true,
+            "--quick" => req.skip_streams = true,
             "--top" => top = args.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "-h" | "--help" => {
-                println!("usage: disktree-cli <drive or folder> [--walk] [--top N]");
+                println!("usage: disktree-cli <drive or folder> [--walk] [--quick] [--top N]
+  --quick  walk without querying each file's streams (faster; misses alternate data streams)");
                 return;
             }
             p => req.path = p.to_string(),
@@ -48,6 +50,9 @@ fn main() {
     println!("on disk     {} ({} bytes)", bytes(counted), count(counted));
     if t.stats.errors > 0 || t.stats.orphans > 0 {
         println!("unreadable  {} folders, orphans {}", t.stats.errors, t.stats.orphans);
+    }
+    if t.stats.stream_errors > 0 {
+        println!("streams     {} items unreadable (size on disk misses their alternate streams)", t.stats.stream_errors);
     }
     if let Some(v) = &t.stats.volume {
         let used = v.used();

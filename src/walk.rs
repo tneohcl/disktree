@@ -9,6 +9,13 @@
 //!
 //! Directory reparse points (junctions, symlinks, mount points) are listed but
 //! never entered.
+//!
+//! Size on disk: a directory entry only knows the main data stream, so every
+//! file (and folder) is also opened for attributes only and asked for its
+//! streams (`FileStreamInfo`), which gives each stream's allocated size,
+//! alternate data streams included. That is one extra open per file; when it
+//! fails, the directory entry's figure is kept and the file is counted in
+//! [`ScanStats::stream_errors`].
 
 use crate::model::{Entry, NONE, ScanMode, ScanStats, Tree, TreeBuilder, flags};
 use crate::scan::Progress;
@@ -16,11 +23,12 @@ use crate::win::{Handle, wide};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+use std::sync::atomic::AtomicU64;
+use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx,
-    OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    FileStreamInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 use windows::core::PCWSTR;
 
@@ -74,8 +82,99 @@ pub fn parse_dir_info(buf: &[u8], out: &mut Vec<RawEntry>) {
     }
 }
 
+/// Allocated bytes of a file's streams, from a `FILE_STREAM_INFO` buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamAlloc {
+    /// The unnamed data stream (`::$DATA`).
+    pub main: u64,
+    /// All named (alternate) data streams together.
+    pub named: u64,
+    /// How many named streams there are.
+    pub named_count: u32,
+}
+
+impl StreamAlloc {
+    pub fn total(&self) -> u64 {
+        self.main + self.named
+    }
+}
+
+/// Parse a buffer of `FILE_STREAM_INFO` records.
+pub fn parse_stream_info(buf: &[u8]) -> StreamAlloc {
+    let mut out = StreamAlloc::default();
+    let mut off = 0usize;
+    while off + 24 <= buf.len() {
+        let r = &buf[off..];
+        let rd32 = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+        let rd64 = |o: usize| u64::from_le_bytes(r[o..o + 8].try_into().unwrap());
+        let next = rd32(0) as usize;
+        let name_bytes = rd32(4) as usize;
+        let alloc = rd64(16);
+        let units: Vec<u16> = r[24..(24 + name_bytes).min(r.len())]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if String::from_utf16_lossy(&units) == "::$DATA" {
+            out.main = alloc;
+        } else {
+            out.named += alloc;
+            out.named_count += 1;
+        }
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    out
+}
+
+/// Ask an open handle for its streams. A folder without named streams
+/// answers "end of file": that is zero streams, not an error.
+fn query_streams(h: HANDLE, buf: &mut Vec<u8>) -> Result<StreamAlloc, String> {
+    loop {
+        let r = unsafe { GetFileInformationByHandleEx(h, FileStreamInfo, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
+        match r {
+            Ok(()) => return Ok(parse_stream_info(buf)),
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(StreamAlloc::default()),
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && buf.len() < (1 << 20) => {
+                let n = buf.len() * 4;
+                buf.resize(n, 0);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Allocated size of every stream of the file or folder at `path` (a full
+/// path). Opens it for attributes only, without following reparse points.
+pub fn stream_alloc(path: &str) -> Result<StreamAlloc, String> {
+    let p = if path.starts_with("\\\\") { path.to_string() } else { format!("\\\\?\\{path}") };
+    let w = wide(&p);
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let h = Handle(h);
+    let mut buf = vec![0u8; 1024];
+    query_streams(h.0, &mut buf)
+}
+
 /// List one directory. `path` must be a full path.
 pub fn list_dir(path: &str) -> Result<Vec<RawEntry>, String> {
+    list_dir_streams(path).map(|(e, _)| e)
+}
+
+/// List one directory and, from the same handle, the allocation of the
+/// folder's own named streams (`None` when that query failed).
+pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>), String> {
     let mut p = path.to_string();
     if !p.starts_with("\\\\") {
         p = format!("\\\\?\\{p}");
@@ -94,6 +193,8 @@ pub fn list_dir(path: &str) -> Result<Vec<RawEntry>, String> {
     }
     .map_err(|e| e.to_string())?;
     let h = Handle(h);
+    let mut sbuf = vec![0u8; 1024];
+    let own = query_streams(h.0, &mut sbuf).ok().map(|s| s.named);
     let mut buf = vec![0u8; 256 * 1024];
     let mut out = Vec::new();
     let mut first = true;
@@ -112,7 +213,7 @@ pub fn list_dir(path: &str) -> Result<Vec<RawEntry>, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, own))
 }
 
 struct Listing {
@@ -121,11 +222,22 @@ struct Listing {
     /// For each entry: the id given to it if it is a directory we descend into.
     child_ids: Vec<u32>,
     error: bool,
+    /// Named-stream bytes of the folder itself.
+    own_alloc: u64,
 }
 
-/// Walk `root` (a drive root like `C:\` or any folder) in parallel.
+/// Walk `root` (a drive root like `C:\` or any folder) in parallel, counting
+/// every stream's allocation.
 pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
+    scan_walk_with(root, progress, true)
+}
+
+/// Walk `root`; with `streams` false the per-file stream query is skipped
+/// (about 4x faster on a system drive, but alternate data streams and
+/// stale directory-entry sizes go uncounted).
+pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<Tree, String> {
     let root = if root.ends_with('\\') { root.to_string() } else { format!("{root}\\") };
+    let stream_errors = AtomicU64::new(0);
     // Fail early (and clearly) when the root itself is unreadable.
     list_dir(&root).map_err(|e| format!("cannot read {root}: {e}"))?;
 
@@ -139,14 +251,37 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
         next_id: &'s AtomicU32,
         listings: &'s Mutex<Vec<Listing>>,
         progress: &'s Progress,
+        stream_errors: &'s AtomicU64,
+        streams: bool,
     ) {
         if progress.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let (entries, error) = match list_dir(&path) {
-            Ok(e) => (e, false),
-            Err(_) => (Vec::new(), true),
+        let (mut entries, error, own) = match list_dir_streams(&path) {
+            Ok((e, own)) => (e, false, own),
+            Err(_) => (Vec::new(), true, Some(0)),
         };
+        let own = if streams { own } else { Some(0) };
+        let mut failed = u64::from(own.is_none());
+        let mut fp = path.clone();
+        if !fp.ends_with('\\') {
+            fp.push('\\');
+        }
+        let base_len = fp.len();
+        for e in entries.iter_mut() {
+            if !streams || e.attrs & FA_DIRECTORY != 0 {
+                continue; // folders report their own streams when listed
+            }
+            fp.truncate(base_len);
+            fp.push_str(&e.name);
+            match stream_alloc(&fp) {
+                Ok(sa) => e.alloc = sa.total(),
+                Err(_) => failed += 1,
+            }
+        }
+        if failed > 0 {
+            stream_errors.fetch_add(failed, Ordering::Relaxed);
+        }
         let mut child_ids = vec![NONE; entries.len()];
         let mut bytes = 0u64;
         for (k, e) in entries.iter().enumerate() {
@@ -159,7 +294,7 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
                         cp.push('\\');
                     }
                     cp.push_str(&e.name);
-                    s.spawn(move |s2| visit(s2, cp, cid, next_id, listings, progress));
+                    s.spawn(move |s2| visit(s2, cp, cid, next_id, listings, progress, stream_errors, streams));
                 }
             } else {
                 bytes += e.size;
@@ -167,13 +302,20 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
         }
         progress.files.fetch_add(entries.len() as u64, Ordering::Relaxed);
         progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-        listings.lock().unwrap().push(Listing { id, entries, child_ids, error });
+        listings.lock().unwrap().push(Listing { id, entries, child_ids, error, own_alloc: own.unwrap_or(0) });
     }
 
     let root_path = root.clone();
-    rayon::scope(|s| {
-        let (n, l, p) = (&next_id, &listings, progress);
-        s.spawn(move |s2| visit(s2, root_path, 0, n, l, p));
+    // Opening files contends inside the kernel: on a 32-thread PC, 6-8 threads
+    // beat 32 (11 s vs 14 s on C: with stream queries; 2.9 s vs 3.1 s without).
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
+    pool.scope(|s| {
+        let (n, l, p, se) = (&next_id, &listings, progress, &stream_errors);
+        s.spawn(move |s2| visit(s2, root_path, 0, n, l, p, se, streams));
     });
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -200,6 +342,13 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
     while let Some(id) = queue.pop_front() {
         let Some(l) = by_id[id as usize].take() else { continue };
         let parent = node_of[id as usize];
+        if l.own_alloc > 0 {
+            if parent == TreeBuilder::ROOT {
+                b.set_root_entry(Entry { is_dir: true, alloc: l.own_alloc, ..Default::default() });
+            } else {
+                b.add_alloc(parent, l.own_alloc);
+            }
+        }
         if l.error {
             errors += 1;
             if parent != TreeBuilder::ROOT {
@@ -235,6 +384,6 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
             }
         }
     }
-    let stats = ScanStats { mode: ScanMode::Walk, errors, ..Default::default() };
+    let stats = ScanStats { mode: ScanMode::Walk, errors, stream_errors: stream_errors.into_inner(), ..Default::default() };
     Ok(b.finish(stats))
 }
