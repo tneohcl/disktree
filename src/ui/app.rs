@@ -1,8 +1,8 @@
-use super::colors::{Kind, ext_color};
+use super::colors::{Kind, kind_of, node_kinds, token};
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
 use crate::scan::{Progress, ScanRequest, counted_alloc, normalise, scan};
-use crate::treemap::{self, LayoutOpts, Rect as TRect, Tile, Weight};
+use crate::treemap::{self, LayoutOpts, Rect as TRect, Smaller, Tile, TileKind, Weight};
 use crate::win;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-const ACCENT: Color32 = Color32::from_rgb(0x4f, 0xd1, 0xc5);
+const ACCENT: Color32 = token::SELECT;
 const ROW_H: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,14 +58,24 @@ pub struct DiskTreeApp {
     focus: u32,
     weight: Weight,
     tiles: Vec<Tile>,
-    tiles_key: (u32, i32, i32, bool),
-    hover: u32,
+    /// Layout cache key: focus, the map's full rect (origin too) and weight.
+    tiles_key: (u32, [i32; 4], bool),
+    hover_tile: Option<usize>,
+    /// Aggregate block (Smaller items / folder index) the user clicked.
+    picked: Option<Tile>,
 
     largest: Vec<u32>,
     types: Vec<ExtStat>,
-    ext_colors: Vec<Color32>,
-    avg_colors: Vec<Color32>,
+    kinds: Vec<Kind>,
+    kinds_present: [bool; 13],
     side: SideTab,
+    /// Map height as a share of the space under the toolbar, and the side
+    /// pane's share of the width beside the tree. Kept across window resizes;
+    /// a splitter drag updates them.
+    map_frac: f32,
+    side_frac: f32,
+    last_avail: Vec2,
+    map_top: f32,
 }
 
 impl DiskTreeApp {
@@ -94,18 +104,33 @@ impl DiskTreeApp {
             focus: NONE,
             weight: Weight::Alloc,
             tiles: Vec::new(),
-            tiles_key: (NONE, 0, 0, false),
-            hover: NONE,
+            tiles_key: (NONE, [0; 4], false),
+            hover_tile: None,
+            picked: None,
             largest: Vec::new(),
             types: Vec::new(),
-            ext_colors: Vec::new(),
-            avg_colors: Vec::new(),
+            kinds: Vec::new(),
+            kinds_present: [false; 13],
             side: SideTab::Largest,
+            map_frac: 0.48,
+            side_frac: 0.0,
+            last_avail: Vec2::ZERO,
+            map_top: 0.0,
         };
         if initial.is_some() {
             app.start_scan(&cc.egui_ctx);
         }
         app
+    }
+
+    /// Map height share and side-pane width share (for layout checks).
+    pub fn pane_fractions(&self) -> (f32, f32) {
+        (self.map_frac, self.side_frac)
+    }
+
+    /// Y of the splitter above the map in the last frame (for layout checks).
+    pub fn map_top_edge(&self) -> f32 {
+        self.map_top
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -145,8 +170,14 @@ impl DiskTreeApp {
     }
 
     fn install(&mut self, tree: Tree) {
-        self.ext_colors = tree.exts.iter().map(|e| ext_color(e)).collect();
-        self.avg_colors = average_colors(&tree, &self.ext_colors);
+        self.kinds = node_kinds(&tree);
+        self.kinds_present = [false; 13];
+        for (i, k) in self.kinds.iter().enumerate() {
+            if !tree.nodes[i].is_dir() {
+                self.kinds_present[*k as usize] = true;
+            }
+        }
+        self.picked = None;
         self.largest = tree.largest_files(1000, self.weight == Weight::Alloc);
         self.types = tree.ext_summary();
         self.expanded.clear();
@@ -154,7 +185,7 @@ impl DiskTreeApp {
         self.selected = tree.root;
         self.focus = tree.root;
         self.tiles.clear();
-        self.tiles_key = (NONE, 0, 0, false);
+        self.tiles_key = (NONE, [0; 4], false);
         self.tree = Some(tree);
         self.apply_sort();
     }
@@ -368,7 +399,8 @@ impl DiskTreeApp {
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(Align::Center))
-            .column(Column::remainder().at_least(220.0).clip(true))
+            // The Name column is not resizable so it always takes the spare width.
+            .column(Column::remainder().at_least(220.0).clip(true).resizable(false))
             .column(Column::initial(84.0).at_least(60.0))
             .column(Column::initial(84.0).at_least(60.0))
             .column(Column::initial(110.0).at_least(70.0))
@@ -380,7 +412,7 @@ impl DiskTreeApp {
         }
         let (sort, desc) = (self.sort, self.sort_desc);
         let hdr = |ui: &mut egui::Ui, label: &str, col: SortCol, out: &mut Option<SortCol>| {
-            let arrow = if sort == col { if desc { " ▼" } else { " ▲" } } else { "" };
+            let arrow = if sort == col { if desc { " (desc)" } else { " (asc)" } } else { "" };
             if ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).strong()).sense(Sense::click())).clicked() {
                 *out = Some(col);
             }
@@ -389,6 +421,7 @@ impl DiskTreeApp {
         let rows = &self.rows;
         let selected = self.selected;
         let expanded = &self.expanded;
+        let kinds = &self.kinds;
         tb.header(22.0, |mut h| {
             h.col(|ui| hdr(ui, "Name", SortCol::Name, &mut new_sort));
             h.col(|ui| hdr(ui, "Size", SortCol::Size, &mut new_sort));
@@ -408,7 +441,7 @@ impl DiskTreeApp {
                 row.col(|ui| {
                     ui.add_space(depth as f32 * 14.0);
                     if has_kids {
-                        let sym = if expanded.contains(&n) { "▾" } else { "▸" };
+                        let sym = if expanded.contains(&n) { "-" } else { "+" };
                         if ui.add(egui::Label::new(RichText::new(sym).monospace()).sense(Sense::click())).clicked() {
                             toggle = Some(n);
                         }
@@ -419,7 +452,7 @@ impl DiskTreeApp {
                     if nd.is_dir() {
                         name = name.color(Color32::from_rgb(0xdd, 0xe6, 0xee));
                     } else {
-                        let c = tree_ext_color(tree, n);
+                        let c = kinds[n as usize].color();
                         ui.painter().rect_filled(
                             Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
                             CornerRadius::same(2),
@@ -432,7 +465,7 @@ impl DiskTreeApp {
                     }
                     ui.label(name);
                     if nd.has(flags::REPARSE) && nd.is_dir() {
-                        ui.label(RichText::new("↪ link, not followed").small().weak());
+                        ui.label(RichText::new("link, not followed").small().weak());
                     }
                     if nd.has(flags::LINK_DUP) {
                         ui.label(RichText::new("hard link, counted elsewhere").small().weak());
@@ -542,6 +575,7 @@ impl DiskTreeApp {
         }
     }
 
+
     fn treemap(&mut self, ui: &mut egui::Ui) {
         let Some(t) = &self.tree else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("No scan yet").weak()));
@@ -550,7 +584,7 @@ impl DiskTreeApp {
         // Breadcrumb + controls.
         let mut new_focus = None;
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.focus != t.root, egui::Button::new("⬆ Up")).clicked() {
+            if ui.add_enabled(self.focus != t.root, egui::Button::new("Up")).clicked() {
                 new_focus = Some(t.node(self.focus).parent);
             }
             for (k, a) in t.ancestry(self.focus).into_iter().enumerate() {
@@ -569,21 +603,39 @@ impl DiskTreeApp {
                 if w != self.weight {
                     self.weight = w;
                     self.tiles_key.0 = NONE;
+                    self.picked = None;
                 }
             });
         });
-        if let Some(f) = new_focus {
-            if f != NONE {
-                self.focus = f;
+        // Legend: the kinds present in this scan, plus the two special blocks.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for k in Kind::LEGEND.iter().chain([Kind::Unscanned].iter()) {
+                if self.kinds_present[*k as usize] {
+                    swatch(ui, k.color());
+                    ui.label(RichText::new(k.label()).small().color(token::TEXT_DIM));
+                    ui.add_space(6.0);
+                }
             }
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(2), token::FOLDER);
+            hatch(ui.painter(), r, 4.0);
+            ui.label(RichText::new("smaller items (zoom in)").small().color(token::TEXT_DIM));
+        });
+        if let Some(f) = new_focus
+            && f != NONE
+        {
+            self.focus = f;
+            self.picked = None;
         }
 
-        let avail = ui.available_size();
-        let (resp, painter) = ui.allocate_painter(avail, Sense::click());
+        let avail = ui.available_size() - Vec2::new(0.0, 22.0);
+        let (resp, painter) = ui.allocate_painter(avail.max(Vec2::splat(10.0)), Sense::click());
         let area = resp.rect;
-        let key = (self.focus, area.width() as i32, area.height() as i32, self.weight == Weight::Alloc);
+        let opts = LayoutOpts { weight: self.weight, ..Default::default() };
+        let q = |v: f32| (v * 8.0).round() as i32;
+        let key = (self.focus, [q(area.min.x), q(area.min.y), q(area.max.x), q(area.max.y)], self.weight == Weight::Alloc);
         if key != self.tiles_key {
-            let opts = LayoutOpts { weight: self.weight, ..Default::default() };
             self.tiles = treemap::layout(
                 t,
                 self.focus,
@@ -592,103 +644,161 @@ impl DiskTreeApp {
             );
             self.tiles_key = key;
         }
-        painter.rect_filled(area, CornerRadius::ZERO, Color32::from_gray(8));
-        // One mesh for every tile, in layout order (folders under their contents):
-        // far cheaper than one shape per tile.
+
+        // Snap edges to physical pixels so 1 px separators stay crisp at any scale.
+        let ppp = ui.ctx().pixels_per_point();
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let snap_rect = |r: Rect| Rect::from_min_max(Pos2::new(snap(r.min.x), snap(r.min.y)), Pos2::new(snap(r.max.x), snap(r.max.y)));
+        let sep = (ppp.round().max(1.0)) / ppp; // one logical pixel, whole physical pixels
+        let weight_text = |n: &crate::model::Node| bytes(if self.weight == Weight::Alloc { n.t_alloc } else { n.t_size });
+
+        painter.rect_filled(area, CornerRadius::ZERO, token::MAP_BG);
+        // One mesh for all fills, in layout order (folders under their contents).
         let mut mesh = egui::Mesh::default();
-        mesh.reserve_vertices(self.tiles.len() * 5);
+        mesh.reserve_vertices(self.tiles.len() * 8);
         mesh.reserve_triangles(self.tiles.len() * 4);
-        let mut labels: Vec<(Rect, String, Color32)> = Vec::new();
-        let pad = LayoutOpts::default().pad as f32;
-        let show = |nd: &crate::model::Node| bytes(if self.weight == Weight::Alloc { nd.t_alloc } else { nd.t_size });
+        let mut labels: Vec<Label> = Vec::new();
+        let mut hatches: Vec<Rect> = Vec::new();
+        let border = opts.border as f32;
         for tile in &self.tiles {
-            let r = to_rect(tile.rect);
             let nd = t.node(tile.node);
-            if tile.is_dir {
-                if tile.depth == 0 {
-                    continue;
-                }
-                // Folders take a dark shade of the mix of what is inside them, so
-                // areas of small files still show what they are.
-                let avg = self.avg_colors.get(tile.node as usize).copied().unwrap_or(Color32::GRAY);
-                mesh.add_colored_rect(r, Color32::from_gray(6));
-                mesh.add_colored_rect(r.shrink(1.0), avg.lerp_to_gamma(Color32::BLACK, 0.62));
-                if tile.header > 0.0 {
-                    let strip = Rect::from_min_size(
-                        r.min + Vec2::splat(pad),
-                        Vec2::new(r.width() - 2.0 * pad, tile.header as f32 - 1.0),
-                    );
-                    mesh.add_colored_rect(strip, avg.lerp_to_gamma(Color32::BLACK, 0.38));
-                    if strip.width() > 40.0 {
-                        labels.push((strip, format!("{}  {}", t.name(tile.node), show(nd)), Color32::from_gray(235)));
+            match tile.kind {
+                TileKind::Dir => {
+                    if tile.depth == 0 {
+                        continue;
+                    }
+                    let frame = snap_rect(to_rect(tile.frame));
+                    if frame.width() <= 0.0 || frame.height() <= 0.0 {
+                        continue;
+                    }
+                    // Neutral folder surface with a well for the contents: the
+                    // well is map background, so file separators read as gaps.
+                    mesh.add_colored_rect(frame, token::FOLDER);
+                    if tile.depth == 1 {
+                        outline(&mut mesh, frame, sep, token::OUTLINE.gamma_multiply(0.45));
+                    }
+                    let well = snap_rect(to_rect(tile.inner));
+                    if well.width() > 0.0 && well.height() > 0.0 {
+                        mesh.add_colored_rect(well, token::MAP_BG);
+                    }
+                    if tile.header > 0.0 {
+                        let strip = Rect::from_min_size(
+                            frame.min + Vec2::splat(border),
+                            Vec2::new(frame.width() - 2.0 * border, tile.header as f32),
+                        );
+                        labels.push(Label { rect: strip, name: chain_name(t, tile), detail: weight_text(nd), color: token::TEXT, dim: token::TEXT_DIM, center: true });
                     }
                 }
-            } else {
-                let c = tree_ext_color_cached(&self.ext_colors, t, tile.node);
-                let q = r.shrink(0.5);
-                if q.width() < 4.0 || q.height() < 4.0 {
-                    mesh.add_colored_rect(q, c);
-                } else {
-                    cushion(&mut mesh, q, c);
+                TileKind::File => {
+                    let r = snap_rect(to_rect(tile.rect));
+                    let q = Rect::from_min_max(r.min, r.max - Vec2::splat(sep));
+                    if q.width() <= 0.0 || q.height() <= 0.0 {
+                        continue;
+                    }
+                    mesh.add_colored_rect(q, self.kinds[tile.node as usize].fill());
+                    if q.width() > 56.0 && q.height() > 16.0 {
+                        labels.push(Label { rect: q.shrink(1.0), name: t.name(tile.node).to_string(), detail: weight_text(nd), color: token::FILE_TEXT, dim: token::FILE_TEXT.gamma_multiply(0.8), center: false });
+                    }
                 }
-                if r.width() > 70.0 && r.height() > 18.0 {
-                    labels.push((r.shrink(2.0), format!("{}  {}", t.name(tile.node), show(nd)), Color32::from_black_alpha(230)));
+                TileKind::Smaller(s) => {
+                    let r = snap_rect(to_rect(tile.rect));
+                    let q = Rect::from_min_max(r.min, r.max - Vec2::splat(sep));
+                    if q.width() <= 0.0 || q.height() <= 0.0 {
+                        continue;
+                    }
+                    mesh.add_colored_rect(q, token::FOLDER);
+                    if q.width() > 10.0 && q.height() > 10.0 {
+                        hatches.push(q);
+                    }
+                    if q.width() > 70.0 && q.height() > 16.0 {
+                        labels.push(Label { rect: q.shrink(1.0), name: smaller_title(&s), detail: bytes(s.weight), color: token::TEXT_DIM, dim: token::TEXT_DIM, center: false });
+                    }
+                }
+                TileKind::Own(b) => {
+                    let r = snap_rect(to_rect(tile.rect));
+                    let q = Rect::from_min_max(r.min, r.max - Vec2::splat(sep));
+                    if q.width() <= 0.0 || q.height() <= 0.0 {
+                        continue;
+                    }
+                    mesh.add_colored_rect(q, token::FOLDER.lerp_to_gamma(token::OUTLINE, 0.22));
+                    if q.width() > 70.0 && q.height() > 16.0 {
+                        labels.push(Label { rect: q.shrink(1.0), name: "folder index".into(), detail: bytes(b), color: token::TEXT_DIM, dim: token::TEXT_DIM, center: false });
+                    }
                 }
             }
         }
         painter.add(egui::Shape::mesh(mesh));
-        for (r, txt, col) in labels {
-            painter.with_clip_rect(r).text(
-                Pos2::new(r.min.x + 4.0, r.center().y.min(r.min.y + 8.0)),
-                egui::Align2::LEFT_CENTER,
-                txt,
-                FontId::proportional(11.0),
-                col,
-            );
+        for h in &hatches {
+            hatch(&painter, *h, 7.0);
         }
-        // Hover: outline the tile and, faintly, the folder it is in.
-        let hover_pos = resp.hover_pos();
-        self.hover = NONE;
-        if let Some(p) = hover_pos {
-            if let Some(tile) = treemap::hit_test(&self.tiles, p.x as f64, p.y as f64) {
-                self.hover = tile.node;
-                let parent = t.node(tile.node).parent;
-                if let Some(pt) = self.tiles.iter().find(|x| x.node == parent && x.depth > 0) {
-                    painter.rect_stroke(to_rect(pt.rect), CornerRadius::ZERO, Stroke::new(1.0, Color32::from_white_alpha(110)), StrokeKind::Inside);
-                }
-                painter.rect_stroke(to_rect(tile.rect), CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+        let font = FontId::proportional(11.5);
+        for l in labels {
+            draw_label(&painter, &l, &font);
+        }
+
+        // Hover: brighten the tile a little and outline it; outline its folder quietly.
+        self.hover_tile = None;
+        if let Some(p) = resp.hover_pos()
+            && let Some(tile) = treemap::hit_test(&self.tiles, p.x as f64, p.y as f64)
+        {
+            let idx = self.tiles.iter().position(|x| std::ptr::eq(x, tile));
+            self.hover_tile = idx;
+            let folder = match tile.kind {
+                TileKind::File | TileKind::Dir => t.node(tile.node).parent,
+                _ => tile.node,
+            };
+            if let Some(ft) = self.tiles.iter().find(|x| x.node == folder && x.is_dir() && x.depth > 0) {
+                painter.rect_stroke(snap_rect(to_rect(ft.frame)), CornerRadius::ZERO, Stroke::new(1.0, token::OUTLINE), StrokeKind::Inside);
             }
+            let r = snap_rect(to_rect(if tile.is_dir() { tile.frame } else { tile.rect }));
+            let r = if tile.is_dir() { r } else { Rect::from_min_max(r.min, r.max - Vec2::splat(sep)) };
+            if !tile.is_dir() {
+                painter.rect_filled(r, CornerRadius::ZERO, Color32::from_white_alpha(20));
+            }
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, token::TEXT.gamma_multiply(0.85)), StrokeKind::Inside);
         }
-        if let Some(sel) = self.tiles.iter().find(|x| x.node == self.selected) {
-            painter.rect_stroke(to_rect(sel.rect), CornerRadius::ZERO, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
-        }
-        let hover = self.hover;
-        let resp = if hover != NONE {
-            let nd = t.node(hover);
-            let tip = format!(
-                "{}\n{} on disk · {} size{}",
-                t.path(hover),
-                bytes(nd.t_alloc),
-                bytes(nd.t_size),
-                if nd.is_dir() { format!(" · {} files", count(nd.t_files)) } else { String::new() }
-            );
-            resp.on_hover_text_at_pointer(tip)
-        } else {
-            resp
+        // Selection: cyan with a dark inner line, so it stands out on any fill
+        // and never looks like the hover outline.
+        let sel_tile = match self.picked {
+            Some(p) if p.node == self.selected => self.tiles.iter().find(|x| x.kind == p.kind && x.node == p.node),
+            _ => self.tiles.iter().find(|x| x.node == self.selected && matches!(x.kind, TileKind::File | TileKind::Dir) && x.depth > 0),
         };
-        if resp.clicked() && hover != NONE {
-            self.select(hover);
+        if let Some(st) = sel_tile {
+            let r = snap_rect(to_rect(if st.is_dir() { st.frame } else { st.rect }));
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, token::SELECT), StrokeKind::Inside);
+            painter.rect_stroke(r.shrink(2.0), CornerRadius::ZERO, Stroke::new(1.0, token::MAP_BG), StrokeKind::Inside);
         }
-        if resp.double_clicked() && hover != NONE {
-            let t = self.tree.as_ref().unwrap();
-            if t.node(hover).is_dir() {
-                self.focus = hover;
-            } else {
-                self.set_focus(t.node(hover).parent);
+
+        let hover = self.hover_tile.map(|i| self.tiles[i]);
+        let resp = match hover {
+            Some(h) => {
+                let tip = tile_description(t, &h, self.weight);
+                resp.on_hover_text_at_pointer(tip)
             }
-        }
-        if resp.secondary_clicked() && hover != NONE {
-            self.selected = hover;
+            None => resp,
+        };
+        if let Some(h) = hover {
+            if resp.clicked() || resp.secondary_clicked() {
+                match h.kind {
+                    TileKind::File | TileKind::Dir => {
+                        self.picked = None;
+                        self.select(h.node);
+                    }
+                    _ => {
+                        // Aggregates have no path of their own: select their folder.
+                        self.select(h.node);
+                        self.picked = Some(h);
+                    }
+                }
+            }
+            if resp.double_clicked() {
+                let t = self.tree.as_ref().unwrap();
+                match h.kind {
+                    TileKind::File => self.set_focus(t.node(h.node).parent),
+                    _ => self.focus = h.node,
+                }
+                self.picked = None;
+            }
         }
         let sel = self.selected;
         resp.context_menu(|ui| {
@@ -696,6 +806,24 @@ impl DiskTreeApp {
                 self.node_menu(ui, sel);
             }
         });
+
+        // Details of the selection (path, size, folder context) under the map.
+        let t = self.tree.as_ref().unwrap();
+        let detail = match self.picked {
+            Some(p) if p.node == self.selected => tile_description(t, &p, self.weight).replace('\n', " · "),
+            _ if self.selected != NONE => {
+                let st = Tile { node: self.selected, rect: TRect::default(), depth: 0, kind: if t.node(self.selected).is_dir() { TileKind::Dir } else { TileKind::File }, frame: TRect::default(), inner: TRect::default(), header: 0.0, chain_top: NONE };
+                tile_description(t, &st, self.weight).replace('\n', " · ")
+            }
+            _ => String::new(),
+        };
+        ui.add(egui::Label::new(RichText::new(detail).small().color(token::TEXT_DIM)).truncate());
+        // Fill the panel exactly: egui shrinks a panel to its content, so any
+        // unused strip here would make the map creep smaller frame by frame.
+        let rest = ui.available_size();
+        if rest.y > 0.0 {
+            ui.allocate_space(rest);
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -712,6 +840,7 @@ impl DiskTreeApp {
                 TableBuilder::new(ui)
                     .id_salt("largest")
                     .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(Align::Center))
                     .sense(Sense::click())
                     .column(Column::initial(80.0))
                     .column(Column::remainder().clip(true))
@@ -729,7 +858,7 @@ impl DiskTreeApp {
                             row.set_selected(n == self.selected);
                             row.col(|ui| right(ui, &bytes(t.node(n).t_alloc)));
                             row.col(|ui| {
-                                let c = tree_ext_color_cached(&self.ext_colors, t, n);
+                                let c = self.kinds[n as usize].color();
                                 ui.painter().rect_filled(
                                     Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
                                     CornerRadius::same(2),
@@ -768,6 +897,7 @@ impl DiskTreeApp {
                 TableBuilder::new(ui)
                     .id_salt("types")
                     .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(Align::Center))
                     .column(Column::initial(90.0).clip(true))
                     .column(Column::initial(80.0))
                     .column(Column::initial(56.0))
@@ -790,7 +920,7 @@ impl DiskTreeApp {
                         body.rows(ROW_H, self.types.len(), |mut row| {
                             let s = &self.types[row.index()];
                             row.col(|ui| {
-                                let c = self.ext_colors.get(s.ext as usize).copied().unwrap_or(Color32::GRAY);
+                                let c = if s.ext == 0 { Kind::Other.color() } else { kind_of(&t.exts[s.ext as usize]).color() };
                                 ui.painter().rect_filled(
                                     Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
                                     CornerRadius::same(2),
@@ -807,7 +937,7 @@ impl DiskTreeApp {
                     });
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    for k in Kind::ALL {
+                    for k in Kind::LEGEND {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(2), k.color());
                         ui.label(RichText::new(k.label()).small());
@@ -818,71 +948,128 @@ impl DiskTreeApp {
     }
 }
 
-fn tree_ext_color(t: &Tree, n: u32) -> Color32 {
-    ext_color(t.ext_name(n))
+/// A legend / list colour marker.
+fn swatch(ui: &mut egui::Ui, c: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(2), c);
 }
 
-fn tree_ext_color_cached(cache: &[Color32], t: &Tree, n: u32) -> Color32 {
-    let nd = t.node(n);
-    if nd.has(flags::SYNTHETIC) {
-        return Color32::from_rgb(0x6a, 0x5a, 0x30);
-    }
-    cache.get(nd.ext as usize).copied().unwrap_or(Color32::GRAY)
+/// A rectangle outline added to the mesh as four thin rectangles.
+fn outline(mesh: &mut egui::Mesh, r: Rect, w: f32, c: Color32) {
+    mesh.add_colored_rect(Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + w)), c);
+    mesh.add_colored_rect(Rect::from_min_max(Pos2::new(r.min.x, r.max.y - w), r.max), c);
+    mesh.add_colored_rect(Rect::from_min_max(Pos2::new(r.min.x, r.min.y + w), Pos2::new(r.min.x + w, r.max.y - w)), c);
+    mesh.add_colored_rect(Rect::from_min_max(Pos2::new(r.max.x - w, r.min.y + w), Pos2::new(r.max.x, r.max.y - w)), c);
 }
 
-/// A "cushion": bright centre, darker edges, so every file reads as its own
-/// raised block even next to files of the same colour.
-fn cushion(mesh: &mut egui::Mesh, r: Rect, c: Color32) {
-    let base = mesh.vertices.len() as u32;
-    let hi = c.lerp_to_gamma(Color32::WHITE, 0.28);
-    let lo = c.lerp_to_gamma(Color32::BLACK, 0.42);
-    let lo_tl = c.lerp_to_gamma(Color32::BLACK, 0.18); // light comes from the top left
-    mesh.colored_vertex(r.center(), hi);
-    mesh.colored_vertex(r.left_top(), lo_tl);
-    mesh.colored_vertex(r.right_top(), lo);
-    mesh.colored_vertex(r.right_bottom(), lo.lerp_to_gamma(Color32::BLACK, 0.2));
-    mesh.colored_vertex(r.left_bottom(), lo);
-    for k in 0..4 {
-        mesh.add_triangle(base, base + 1 + k, base + 1 + (k + 1) % 4);
+/// Very faint diagonal hatching: marks "Smaller items" blocks as aggregates,
+/// so they never read as empty or free space.
+fn hatch(painter: &egui::Painter, r: Rect, spacing: f32) {
+    let p = painter.with_clip_rect(r);
+    let stroke = Stroke::new(1.0, Color32::from_white_alpha(14));
+    let mut d = -r.height();
+    while d < r.width() {
+        p.line_segment([Pos2::new(r.min.x + d, r.max.y), Pos2::new(r.min.x + d + r.height(), r.min.y)], stroke);
+        d += spacing;
     }
 }
 
-/// Size-weighted average colour of everything under each node.
-fn average_colors(t: &Tree, ext_colors: &[Color32]) -> Vec<Color32> {
-    let n = t.nodes.len();
-    let mut acc = vec![[0f32; 4]; n];
-    let mut order = Vec::with_capacity(n);
-    let mut stack = vec![t.root];
-    while let Some(i) = stack.pop() {
-        order.push(i);
-        stack.extend_from_slice(t.children(i));
-    }
-    for &i in order.iter().rev() {
-        let nd = t.node(i);
-        if !nd.is_dir() {
-            let w = nd.t_alloc.max(1) as f32;
-            let c = tree_ext_color_cached(ext_colors, t, i);
-            acc[i as usize] = [c.r() as f32 * w, c.g() as f32 * w, c.b() as f32 * w, w];
-        }
-        if i != t.root && nd.parent != NONE {
-            let a = acc[i as usize];
-            let p = &mut acc[nd.parent as usize];
-            for k in 0..4 {
-                p[k] += a[k];
-            }
+/// Title of a "Smaller items" block. "files" only when it holds files only.
+/// Title-strip text: the folder's name, prefixed by any single-child wrapper
+/// folders above it that gave up their own strip (`a\b\this`).
+fn chain_name(t: &Tree, tile: &Tile) -> String {
+    let mut parts = vec![t.name(tile.node)];
+    if tile.chain_top != NONE {
+        let mut n = tile.node;
+        while n != tile.chain_top && n != t.root {
+            n = t.node(n).parent;
+            parts.push(t.name(n));
         }
     }
-    acc.iter()
-        .map(|a| {
-            if a[3] <= 0.0 {
-                Color32::from_gray(90)
+    parts.reverse();
+    parts.join("\\")
+}
+
+fn smaller_title(s: &Smaller) -> String {
+    if s.capped {
+        "Not drawn here (zoom in)".into()
+    } else if s.has_dirs {
+        "Smaller items".into()
+    } else {
+        format!("{} smaller files", count(s.entries))
+    }
+}
+
+/// Tooltip / detail text for a tile. Aggregates describe their folder; they
+/// have no path of their own.
+fn tile_description(t: &Tree, tile: &Tile, w: Weight) -> String {
+    let measure = if w == Weight::Alloc { "on disk" } else { "size" };
+    match tile.kind {
+        TileKind::Smaller(s) => {
+            let what = if s.has_dirs {
+                format!("{} entries ({} files inside)", count(s.entries), count(s.files))
             } else {
-                Color32::from_rgb((a[0] / a[3]) as u8, (a[1] / a[3]) as u8, (a[2] / a[3]) as u8)
+                format!("{} files", count(s.entries))
+            };
+            let why = if s.capped { "not drawn to keep the map fast" } else { "each too small to draw" };
+            format!("{} in {}\n{} {} · {} — {}. Double-click to zoom in.", smaller_title(&s), t.path(tile.node), bytes(s.weight), measure, what, why)
+        }
+        TileKind::Own(b) => format!("Folder index of {}\n{} {} (NTFS directory blocks)", t.path(tile.node), bytes(b), measure),
+        _ => {
+            let nd = t.node(tile.node);
+            let mut s = format!("{}\n{} on disk · {} size", t.path(tile.node), bytes(nd.t_alloc), bytes(nd.t_size));
+            if nd.is_dir() {
+                s.push_str(&format!(" · {} files", count(nd.t_files)));
             }
-        })
-        .collect()
+            if nd.has(flags::LINK_DUP) {
+                s.push_str(" · hard link, counted elsewhere");
+            }
+            s
+        }
+    }
 }
 
+struct Label {
+    rect: Rect,
+    name: String,
+    detail: String,
+    color: Color32,
+    dim: Color32,
+    /// Vertically centred (title strips) or top-aligned (tiles).
+    center: bool,
+}
+
+/// Cut `s` with an ellipsis so it fits `max_w`.
+fn elide(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> Option<String> {
+    let width = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    if width(s) <= max_w {
+        return Some(s.to_string());
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        if width(&cand) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    if lo < 2 { None } else { Some(chars[..lo].iter().collect::<String>() + "…") }
+}
+
+/// Name (elided) then the size, inside the label's rect.
+fn draw_label(painter: &egui::Painter, l: &Label, font: &FontId) {
+    let pad = 5.0;
+    let y = if l.center { l.rect.center().y } else { l.rect.min.y + 8.5 };
+    let detail_w = painter.layout_no_wrap(l.detail.clone(), font.clone(), l.dim).size().x;
+    let avail = l.rect.width() - 2.0 * pad;
+    let clip = painter.with_clip_rect(l.rect);
+    let show_detail = detail_w + 40.0 <= avail;
+    let name_w = if show_detail { avail - detail_w - 8.0 } else { avail };
+    let Some(name) = elide(painter, &l.name, font, name_w) else { return };
+    let name_rect = clip.text(Pos2::new(l.rect.min.x + pad, y), egui::Align2::LEFT_CENTER, name, font.clone(), l.color);
+    if show_detail {
+        clip.text(Pos2::new(name_rect.max.x + 8.0, y), egui::Align2::LEFT_CENTER, &l.detail, font.clone(), l.dim);
+    }
+}
 fn to_rect(r: TRect) -> Rect {
     Rect::from_min_size(Pos2::new(r.x as f32, r.y as f32), Vec2::new(r.w as f32, r.h as f32))
 }
@@ -929,14 +1116,50 @@ impl eframe::App for DiskTreeApp {
             self.status(ui);
             ui.add_space(2.0);
         });
-        let h = ui.available_height();
-        egui::Panel::bottom("treemap").resizable(true).default_size(h * 0.48).min_size(120.0).show(ui, |ui| {
+        // Panes keep their proportions when the window changes size: when the
+        // space changes, re-apply the saved shares for one frame; otherwise the
+        // splitters work normally and a drag updates the shares.
+        const MIN_TREE_H: f32 = 140.0;
+        const MIN_MAP_H: f32 = 120.0;
+        const MIN_TREE_W: f32 = 320.0;
+        const MIN_SIDE_W: f32 = 240.0;
+        let avail = ui.available_size();
+        let resized = (avail - self.last_avail).length() > 0.5;
+        self.last_avail = avail;
+        let map_h = (avail.y * self.map_frac).clamp(MIN_MAP_H, (avail.y - MIN_TREE_H).max(MIN_MAP_H));
+        let mut map_panel = egui::Panel::bottom("treemap").resizable(true).min_size(MIN_MAP_H).max_size((avail.y - MIN_TREE_H).max(MIN_MAP_H));
+        if resized {
+            map_panel = map_panel.exact_size(map_h);
+        } else {
+            map_panel = map_panel.default_size(map_h);
+        }
+        let mr = map_panel.show(ui, |ui| {
             self.treemap(ui);
         });
-        egui::Panel::right("side").resizable(true).default_size(380.0).min_size(240.0).show(ui, |ui| {
+        self.map_top = mr.response.rect.min.y;
+        // The panel's outer height is the space it took from the window.
+        let got_h = avail.y - ui.available_height();
+        if !resized && avail.y > 0.0 && (got_h - map_h).abs() > 0.5 {
+            self.map_frac = (got_h / avail.y).clamp(0.1, 0.9);
+        }
+        let row_w = ui.available_width();
+        if self.side_frac <= 0.0 {
+            self.side_frac = (380.0 / row_w.max(1.0)).clamp(0.15, 0.6);
+        }
+        let side_w = (row_w * self.side_frac).clamp(MIN_SIDE_W, (row_w - MIN_TREE_W).max(MIN_SIDE_W));
+        let mut side_panel = egui::Panel::right("side").resizable(true).min_size(MIN_SIDE_W).max_size((row_w - MIN_TREE_W).max(MIN_SIDE_W));
+        if resized {
+            side_panel = side_panel.exact_size(side_w);
+        } else {
+            side_panel = side_panel.default_size(side_w);
+        }
+        side_panel.show(ui, |ui| {
             self.side_panel(ui);
         });
-        egui::CentralPanel::default().show(ui, |ui| {
+        let got_w = row_w - ui.available_width();
+        if !resized && row_w > 0.0 && (got_w - side_w).abs() > 0.5 {
+            self.side_frac = (got_w / row_w).clamp(0.1, 0.8);
+        }        egui::CentralPanel::default().show(ui, |ui| {
             self.tree_table(ui);
         });
     }

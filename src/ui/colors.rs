@@ -1,11 +1,34 @@
-//! Treemap colours: one hue per kind of file, small lightness changes per
-//! extension so neighbouring types stay distinguishable.
+//! Colours: semantic tokens for the window and treemap ("Clear groups" look),
+//! and one stable colour per kind of file, shared by the map, lists and legend.
 
-use eframe::egui::{Color32, ecolor::Hsva};
+use crate::model::{Tree, flags};
+use eframe::egui::Color32;
 
-/// Broad file kinds used for colouring and the legend.
+/// Semantic colour tokens (dark appearance).
+pub mod token {
+    use eframe::egui::Color32;
+    /// Map background, and the 1 px separators between files.
+    pub const MAP_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x1F);
+    /// Folder frames and title strips.
+    pub const FOLDER: Color32 = Color32::from_rgb(0x22, 0x2A, 0x35);
+    pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xF2, 0xF8);
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(0xAC, 0xB9, 0xCA);
+    /// Quiet folder outline (hovered file's folder).
+    pub const OUTLINE: Color32 = Color32::from_rgb(0x71, 0x84, 0x9D);
+    /// Selection and keyboard focus.
+    pub const SELECT: Color32 = Color32::from_rgb(0x56, 0xE1, 0xCE);
+    /// Labels on file tiles.
+    pub const FILE_TEXT: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFB);
+}
+
+/// Share of the category colour in a file tile (the rest is folder surface).
+pub const FILL_MIX: f32 = 0.54;
+
+/// Kinds of file, for colour and the legend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Kind {
+    Program,
     Video,
     Image,
     Audio,
@@ -13,14 +36,17 @@ pub enum Kind {
     Model,
     DiskImage,
     Text,
-    Binary,
     Scene,
     Document,
+    System,
     Other,
+    /// Space the directory walk could not see (synthetic).
+    Unscanned,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const LEGEND: [Kind; 12] = [
+        Kind::Program,
         Kind::Video,
         Kind::Image,
         Kind::Audio,
@@ -28,53 +54,61 @@ impl Kind {
         Kind::Model,
         Kind::DiskImage,
         Kind::Text,
-        Kind::Binary,
         Kind::Scene,
         Kind::Document,
+        Kind::System,
         Kind::Other,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Kind::Program => "programs",
             Kind::Video => "video",
-            Kind::Image => "image",
+            Kind::Image => "images",
             Kind::Audio => "audio",
-            Kind::Archive => "archive",
-            Kind::Model => "AI model",
-            Kind::DiskImage => "disk / VM image",
+            Kind::Archive => "archives",
+            Kind::Model => "AI models",
+            Kind::DiskImage => "disk/VM images",
             Kind::Text => "code & text",
-            Kind::Binary => "program",
-            Kind::Scene => "3D / scene",
-            Kind::Document => "document",
+            Kind::Scene => "3D & scenes",
+            Kind::Document => "documents",
+            Kind::System => "system",
             Kind::Other => "other",
+            Kind::Unscanned => "not scanned",
         }
     }
 
-    /// (hue 0..1, saturation, value)
-    fn base(self) -> (f32, f32, f32) {
-        match self {
-            Kind::Video => (0.98, 0.62, 0.86),
-            Kind::Image => (0.08, 0.66, 0.92),
-            Kind::Audio => (0.14, 0.62, 0.90),
-            Kind::Archive => (0.76, 0.45, 0.82),
-            Kind::Model => (0.90, 0.55, 0.88),
-            Kind::DiskImage => (0.83, 0.35, 0.70),
-            Kind::Text => (0.33, 0.50, 0.78),
-            Kind::Binary => (0.58, 0.55, 0.88),
-            Kind::Scene => (0.47, 0.55, 0.80),
-            Kind::Document => (0.24, 0.45, 0.82),
-            Kind::Other => (0.60, 0.08, 0.62),
-        }
-    }
-
+    /// Base colour: legend swatches and list markers.
     pub fn color(self) -> Color32 {
-        let (h, s, v) = self.base();
-        Hsva::new(h, vivid(s), v, 1.0).into()
+        let (r, g, b) = match self {
+            Kind::Program => (0x55, 0x9A, 0xE8),
+            Kind::Video => (0xE4, 0xA1, 0x4E),
+            Kind::Image => (0xD8, 0xC2, 0x5A),
+            Kind::Audio => (0xE0, 0x7F, 0x6A),
+            Kind::Archive => (0xAB, 0x87, 0xDC),
+            Kind::Model => (0xD5, 0x7B, 0xB8),
+            Kind::DiskImage => (0xB9, 0x8E, 0x6E),
+            Kind::Text => (0x6C, 0xC2, 0x87),
+            Kind::Scene => (0x4F, 0xB0, 0xC6),
+            Kind::Document => (0xA9, 0xB8, 0x5A),
+            Kind::System => (0x7D, 0x94, 0xAE),
+            Kind::Other => (0x87, 0x96, 0xA8),
+            Kind::Unscanned => (0x8A, 0x76, 0x4A),
+        };
+        Color32::from_rgb(r, g, b)
+    }
+
+    /// Flat file-tile fill: the base colour mixed once with the folder surface.
+    pub fn fill(self) -> Color32 {
+        token::FOLDER.lerp_to_gamma(self.color(), FILL_MIX)
     }
 }
 
+/// Kind from the extension alone.
 pub fn kind_of(ext: &str) -> Kind {
     match ext {
+        "exe" | "dll" | "sys" | "msi" | "drv" | "ocx" | "node" | "pyd" | "so" | "lib" | "pdb" | "obj" | "a"
+        | "mui" | "cat" | "msp" | "appx" | "msix" | "pyc" | "jar" => Kind::Program,
         "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "m4v" | "mxf" | "r3d" | "braw" | "mts" | "m2ts" | "mpg"
         | "mpeg" | "prproj" => Kind::Video,
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "exr" | "psd" | "psb" | "webp" | "heic" | "dds"
@@ -88,8 +122,6 @@ pub fn kind_of(ext: &str) -> Kind {
         "rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "c" | "cpp" | "h" | "hpp" | "cs" | "java" | "go" | "json"
         | "jsonl" | "xml" | "yaml" | "yml" | "toml" | "md" | "txt" | "log" | "csv" | "html" | "css" | "ini"
         | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "db" | "sqlite" | "etl" | "evtx" => Kind::Text,
-        "exe" | "dll" | "sys" | "msi" | "drv" | "ocx" | "node" | "pyd" | "so" | "lib" | "pdb" | "obj" | "a"
-        | "mui" | "cat" | "msp" | "appx" | "msix" | "pyc" | "jar" => Kind::Binary,
         "blend" | "fbx" | "abc" | "usd" | "usda" | "usdc" | "usdz" | "uasset" | "umap" | "hip" | "hipnc" | "bgeo"
         | "vdb" | "ma" | "mb" | "max" | "c4d" | "glb" | "gltf" | "ply" | "stl" | "ztl" | "spp" | "sbsar" | "ddc" => {
             Kind::Scene
@@ -99,32 +131,44 @@ pub fn kind_of(ext: &str) -> Kind {
     }
 }
 
-/// Stronger saturation so files stand out from the dark folder frames.
-fn vivid(s: f32) -> f32 {
-    (s * 1.25).min(0.9)
-}
+/// Files at the volume root that are positively Windows' own.
+const ROOT_SYSTEM_FILES: [&str; 4] = ["pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log.tmp"];
 
-fn hash(s: &str) -> u32 {
-    // FNV-1a
-    let mut h: u32 = 0x811c_9dc5;
-    for b in s.bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
+/// Kind of every node, computed once per scan (O(n), not per frame).
+///
+/// "System" is only given to files identified by place, never by extension:
+/// the paging/hibernation files and NTFS metadata (`$...`) at the root of a
+/// drive scan, and anything under `System Volume Information` or `$Extend`.
+pub fn node_kinds(t: &Tree) -> Vec<Kind> {
+    let drive_root = t.name(t.root).ends_with(":\\");
+    let mut kinds = vec![Kind::Other; t.nodes.len()];
+    let mut ext_kind: Vec<Kind> = t.exts.iter().map(|e| kind_of(e)).collect();
+    if ext_kind.is_empty() {
+        ext_kind.push(Kind::Other);
     }
-    h
-}
-
-/// Colour for a file extension.
-pub fn ext_color(ext: &str) -> Color32 {
-    let (h, s, v) = kind_of(ext).base();
-    let k = hash(ext);
-    let dv = ((k & 0xFF) as f32 / 255.0 - 0.5) * 0.22;
-    let dh = (((k >> 8) & 0xFF) as f32 / 255.0 - 0.5) * 0.05;
-    Hsva::new((h + dh).rem_euclid(1.0), vivid(s), (v + dv).clamp(0.45, 1.0), 1.0).into()
-}
-
-/// Background for folder frames, darker as they nest deeper.
-pub fn dir_color(depth: u16) -> Color32 {
-    let v = (0.24 - depth as f32 * 0.025).max(0.10);
-    Hsva::new(0.55, 0.18, v, 1.0).into()
+    let mut stack: Vec<(u32, bool)> = vec![(t.root, false)];
+    while let Some((i, sys)) = stack.pop() {
+        let nd = t.node(i);
+        let name = t.name(i);
+        let at_root = nd.parent == t.root && i != t.root;
+        let is_sys = sys
+            || (drive_root
+                && at_root
+                && (name.starts_with('$')
+                    || name.eq_ignore_ascii_case("System Volume Information")
+                    || (!nd.is_dir() && ROOT_SYSTEM_FILES.iter().any(|s| name.eq_ignore_ascii_case(s)))));
+        kinds[i as usize] = if nd.has(flags::SYNTHETIC) && !nd.is_dir() {
+            Kind::Unscanned
+        } else if is_sys {
+            Kind::System
+        } else {
+            ext_kind[nd.ext as usize]
+        };
+        if nd.is_dir() {
+            for &c in t.children(i) {
+                stack.push((c, is_sys));
+            }
+        }
+    }
+    kinds
 }
