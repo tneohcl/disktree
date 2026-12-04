@@ -633,9 +633,15 @@ impl DiskTreeApp {
                 match r {
                     Ok(true) => {
                         let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
-                        self.forget(d.node);
+                        let promoted = self.forget(d.node);
                         let how = if d.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
-                        self.notice = Some((format!("{how}: {} ({size})", d.path), false));
+                        let mut msg = format!("{how}: {} ({size})", d.path);
+                        if promoted > 0 {
+                            msg.push_str(". Other hard links still use some of this data, so that space was not freed");
+                        } else if !d.permanent {
+                            msg.push_str(". The space is freed when the Recycle Bin is emptied");
+                        }
+                        self.notice = Some((msg, false));
                     }
                     Ok(false) => self.notice = Some(("Delete cancelled.".into(), false)),
                     Err(e) => {
@@ -652,13 +658,12 @@ impl DiskTreeApp {
         }
     }
 
-    /// Take a deleted item out of the tree and every view of it.
-    fn forget(&mut self, n: u32) {
-        let Some(t) = &mut self.tree else { return };
+    /// Take a deleted item out of the tree and every view of it. Returns how
+    /// many hard links elsewhere took over its bytes.
+    fn forget(&mut self, n: u32) -> u32 {
+        let Some(t) = &mut self.tree else { return 0 };
         let parent = t.node(n).parent;
-        if !t.remove(n) {
-            return;
-        }
+        let Some(r) = t.remove_item(n) else { return 0 };
         let gone = |t: &Tree, x: u32| x != NONE && t.node(x).has(flags::DELETED);
         if gone(t, self.selected) {
             self.selected = parent;
@@ -671,6 +676,7 @@ impl DiskTreeApp {
         self.picked = None;
         self.tiles_key.0 = NONE;
         self.rows_dirty = true;
+        r.promoted
     }
 
     /// Open the Windows right-click menu for `n` at the pointer.

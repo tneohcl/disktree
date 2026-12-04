@@ -154,6 +154,19 @@ pub struct Tree {
     pub exts: Vec<String>,
     pub root: u32,
     pub stats: ScanStats,
+    /// Hard-link groups: every name of a file that has more than one, by a
+    /// file identity (file ID or MFT record). Only the counted name carries
+    /// the bytes; the others are [`flags::LINK_DUP`].
+    links: HashMap<u64, Vec<u32>>,
+    link_of: HashMap<u32, u64>,
+}
+
+/// What [`Tree::remove_item`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// Hard links elsewhere in the tree that took over the bytes of a
+    /// removed counted name (that data is still on disk).
+    pub promoted: u32,
 }
 
 /// Per-extension totals.
@@ -185,6 +198,57 @@ impl Tree {
     /// on disk: detach it from its parent and subtract its totals from every
     /// ancestor. The root cannot be removed.
     pub fn remove(&mut self, n: u32) -> bool {
+        self.remove_item(n).is_some()
+    }
+
+    /// [`Tree::remove`], and when a removed name was the counted link of a
+    /// hard-linked file whose other names remain, one of those takes over
+    /// its bytes, so totals match a fresh scan.
+    pub fn remove_item(&mut self, n: u32) -> Option<Removed> {
+        if !self.detach(n) {
+            return None;
+        }
+        // Mark the subtree, then hand counted bytes to surviving aliases.
+        let mut gone = Vec::new();
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            self.nodes[x as usize].flags |= flags::DELETED;
+            gone.push(x);
+            stack.extend_from_slice(self.children(x));
+        }
+        let mut out = Removed::default();
+        for x in gone {
+            let nd = &self.nodes[x as usize];
+            if nd.is_dir() || nd.has(flags::LINK_DUP) || nd.has(flags::SYNTHETIC) {
+                continue;
+            }
+            let Some(g) = self.link_of.get(&x) else { continue };
+            let Some(&heir) = self.links[g].iter().find(|&&a| !self.nodes[a as usize].has(flags::DELETED)) else { continue };
+            let h = &mut self.nodes[heir as usize];
+            if !h.has(flags::LINK_DUP) {
+                continue; // already counted (should not happen)
+            }
+            h.flags &= !flags::LINK_DUP;
+            h.t_size = h.size;
+            h.t_alloc = h.alloc;
+            let (ds, da) = (h.size, h.alloc);
+            let mut cur = h.parent;
+            while cur != NONE {
+                let a = &mut self.nodes[cur as usize];
+                a.t_size += ds;
+                a.t_alloc += da;
+                if cur == self.root {
+                    break;
+                }
+                cur = a.parent;
+            }
+            out.promoted += 1;
+        }
+        Some(out)
+    }
+
+    /// Detach `n` from its parent and subtract its totals from every ancestor.
+    fn detach(&mut self, n: u32) -> bool {
         if n == self.root || n as usize >= self.nodes.len() || self.nodes[n as usize].has(flags::DELETED) {
             return false;
         }
@@ -215,12 +279,6 @@ impl Tree {
                 break;
             }
             cur = a.parent;
-        }
-        // Mark the subtree.
-        let mut stack = vec![n];
-        while let Some(x) = stack.pop() {
-            self.nodes[x as usize].flags |= flags::DELETED;
-            stack.extend_from_slice(self.children(x));
         }
         true
     }
@@ -336,6 +394,7 @@ pub struct TreeBuilder {
     names: String,
     exts: Vec<String>,
     ext_map: HashMap<String, u32>,
+    links: Vec<(u64, u32)>,
 }
 
 impl TreeBuilder {
@@ -347,6 +406,7 @@ impl TreeBuilder {
             names: String::new(),
             exts: vec![String::new()],
             ext_map: HashMap::new(),
+            links: Vec::new(),
         };
         b.push(NONE, root_name, Entry::dir());
         b
@@ -393,6 +453,13 @@ impl TreeBuilder {
         self.nodes[node as usize].parent = parent;
     }
 
+    /// Record `node` as one name of hard-linked file `group` (any identity
+    /// that is the same for every name: file ID, MFT record). Call it for
+    /// every name, the counted one included, only for files with 2+ names.
+    pub fn add_link(&mut self, group: u64, node: u32) {
+        self.links.push((group, node));
+    }
+
     /// Add flag bits to an existing node.
     pub fn mark(&mut self, node: u32, f: u8) {
         self.nodes[node as usize].flags |= f;
@@ -404,7 +471,9 @@ impl TreeBuilder {
         for (i, e) in tree.exts.iter().enumerate().skip(1) {
             ext_map.insert(e.clone(), i as u32);
         }
-        (TreeBuilder { nodes: tree.nodes, names: tree.names, exts: tree.exts, ext_map }, tree.stats)
+        let mut links: Vec<(u64, u32)> = tree.links.iter().flat_map(|(g, v)| v.iter().map(move |&n| (*g, n))).collect();
+        links.sort_unstable();
+        (TreeBuilder { nodes: tree.nodes, names: tree.names, exts: tree.exts, ext_map, links }, tree.stats)
     }
 
     fn push(&mut self, parent: u32, name: &str, e: Entry) -> u32 {
@@ -450,6 +519,7 @@ impl TreeBuilder {
     /// under the root, aggregate totals and sort children by size.
     pub fn finish(mut self, stats: ScanStats) -> Tree {
         let mut stats = stats;
+        let links = std::mem::take(&mut self.links);
         let n = self.nodes.len();
         // Anything with no valid parent goes to the orphans bucket.
         let mut orphan_dir = NONE;
@@ -481,6 +551,7 @@ impl TreeBuilder {
                 names: std::mem::take(&mut tree.names),
                 exts: std::mem::take(&mut tree.exts),
                 ext_map: HashMap::new(),
+                links: Vec::new(),
             };
             let mut od = if orphan_dir != NONE && seen[orphan_dir as usize] { orphan_dir } else { NONE };
             if od == NONE {
@@ -496,6 +567,10 @@ impl TreeBuilder {
             tree = b.link();
         }
 
+        for (g, n) in links {
+            tree.links.entry(g).or_default().push(n);
+            tree.link_of.insert(n, g);
+        }
         tree.aggregate();
         tree.sort_children_by(|t, a, b| {
             let (na, nb) = (t.node(a), t.node(b));
@@ -525,7 +600,16 @@ impl TreeBuilder {
             children[slot as usize] = i as u32;
             nodes[p].children_len += 1;
         }
-        Tree { nodes, names: self.names, children, exts: self.exts, root: 0, stats: ScanStats::default() }
+        Tree {
+            nodes,
+            names: self.names,
+            children,
+            exts: self.exts,
+            root: 0,
+            stats: ScanStats::default(),
+            links: HashMap::new(),
+            link_of: HashMap::new(),
+        }
     }
 }
 

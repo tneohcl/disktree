@@ -341,4 +341,13 @@ fn tree_from_records_links_parents_and_counts_links_once() {
     assert!(t.node(by_name("Link")[0]).has(flags::REPARSE));
     assert_eq!(t.node(users).t_files, 1);
     assert_eq!(t.node(users).t_mtime, 300);
+
+    // Removing the counted name hands the bytes to the other one, which
+    // stays listed as a largest file (MFT link groups are by record).
+    let mut t2 = t.clone();
+    let counted = *shared.iter().find(|&&i| !t.node(i).has(flags::LINK_DUP)).unwrap();
+    let other = *shared.iter().find(|&&i| i != counted).unwrap();
+    assert_eq!(t2.remove_item(counted).unwrap().promoted, 1);
+    assert_eq!(t2.node(t2.root).t_alloc, root.t_alloc, "the data is still on disk");
+    assert!(t2.largest_files(10, true).contains(&other));
 }

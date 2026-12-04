@@ -342,13 +342,18 @@ pub fn build_tree(table: &[FileRec], root_name: &str, stats: ScanStats) -> Tree 
         } else {
             Entry { is_dir: false, size: f.size, alloc: f.alloc, mtime: f.mtime, flags: fl }
         };
-        for (k, n) in visible_names(&f.names).into_iter().enumerate() {
+        let names = visible_names(&f.names);
+        let linked = !f.is_dir && names.len() > 1;
+        for (k, n) in names.into_iter().enumerate() {
             let mut e = entry;
             if k > 0 {
                 // Extra hard link: listed, bytes counted only once.
                 e.flags |= flags::LINK_DUP;
             }
             let idx = b.add(NONE, &n.name, e);
+            if linked {
+                b.add_link(recno as u64, idx);
+            }
             if f.is_dir && k == 0 {
                 dir_node[recno] = idx;
             }

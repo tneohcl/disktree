@@ -20,7 +20,7 @@
 use crate::model::{Entry, NONE, ScanMode, ScanStats, Tree, TreeBuilder, flags};
 use crate::scan::Progress;
 use crate::win::{Handle, wide};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::atomic::AtomicU64;
@@ -353,7 +353,9 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
     let mut b = TreeBuilder::with_capacity(&root, total + 1);
     let mut node_of = vec![NONE; max_id];
     node_of[0] = TreeBuilder::ROOT;
-    let mut seen_ids: HashSet<u64> = HashSet::with_capacity(total);
+    // File ID -> its first (counted) name, and whether its link group has
+    // been recorded yet.
+    let mut seen_ids: HashMap<u64, (u32, bool)> = HashMap::with_capacity(total);
     let mut errors = 0u64;
     // Breadth first from the root, so the first link of a hard-linked file met
     // in a shallow folder is the one that counts, deterministically.
@@ -396,10 +398,25 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
                     queue.push_back(cid);
                 }
             } else {
-                if e.file_id != 0 && !seen_ids.insert(e.file_id) {
+                let dup = e.file_id != 0 && seen_ids.contains_key(&e.file_id);
+                if dup {
                     fl |= flags::LINK_DUP;
                 }
-                b.add(parent, &e.name, Entry { is_dir: false, size: e.size, alloc: e.alloc, mtime: e.mtime, flags: fl });
+                let idx = b.add(parent, &e.name, Entry { is_dir: false, size: e.size, alloc: e.alloc, mtime: e.mtime, flags: fl });
+                if e.file_id != 0 {
+                    match seen_ids.get_mut(&e.file_id) {
+                        None => {
+                            seen_ids.insert(e.file_id, (idx, false));
+                        }
+                        Some((first, recorded)) => {
+                            if !*recorded {
+                                b.add_link(e.file_id, *first);
+                                *recorded = true;
+                            }
+                            b.add_link(e.file_id, idx);
+                        }
+                    }
+                }
             }
         }
     }
