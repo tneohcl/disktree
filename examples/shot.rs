@@ -2,6 +2,8 @@
 //! comparisons). Read-only like the app: it only scans.
 //!
 //!   cargo run --release --example shot -- <path> <out.png> [width height pixels_per_point wait_secs]
+//!
+//! A path of `-` starts with no scan (the start screen).
 
 use eframe::egui;
 use egui_kittest::Harness;
@@ -21,7 +23,7 @@ fn main() {
         .with_size([w, h])
         .with_pixels_per_point(ppp)
         .wgpu()
-        .build_eframe(|cc| disktree::ui::DiskTreeApp::new(cc, Some(path.clone())));
+        .build_eframe(|cc| disktree::ui::DiskTreeApp::new(cc, (path != "-").then(|| path.clone())));
     // Let the background scan finish, then settle the layout.
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(wait) {
@@ -31,7 +33,8 @@ fn main() {
     harness.run_steps(4);
     let img = harness.render().expect("render");
     img.save(&out).expect("save png");
-    println!("saved {out} ({}x{})", img.width(), img.height());
+    let (m, s) = harness.state().pane_fractions();
+    println!("saved {out} ({}x{})  map {m:.3} side {s:.3}  map top {:.0}", img.width(), img.height(), harness.state().map_top_edge());
 
     // Optional: open the drive picker and save that too.
     if a.get(6).map(|s| s == "drives").unwrap_or(false) {

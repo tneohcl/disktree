@@ -117,3 +117,35 @@ fn clicking_a_row_then_arrows_still_work() {
     assert_eq!(sel(&h), format!("{root}\\big"));
     let _ = egui::Id::unique("unused");
 }
+
+#[test]
+fn shift_delete_as_windows_sends_it() {
+    // egui-winit turns Shift+Delete into a "cut" command on Windows; the app
+    // must treat that as Shift+Delete, not miss it.
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::End, Modifiers::NONE);
+    h.event_modifiers(egui::Event::Cut, Modifiers::SHIFT);
+    h.run_steps(2);
+    assert_eq!(h.state().delete_pending(), Some((format!("{root}\\small"), true)));
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    // Ctrl+C arrives as "copy" and must not open anything.
+    h.event_modifiers(egui::Event::Copy, Modifiers::COMMAND);
+    h.run_steps(2);
+    assert_eq!(h.state().delete_pending(), None);
+    assert!(d.path().join("small").exists());
+}
+
+#[test]
+fn map_pane_keeps_its_height_frame_after_frame() {
+    // The map's panel shrank a fraction of a pixel per frame (text rounding)
+    // until it was a third of its share; it must hold still.
+    let d = fixture();
+    let mut h = app(d.path().to_str().unwrap());
+    let top = h.state().map_top_edge();
+    h.run_steps(120);
+    let after = h.state().map_top_edge();
+    assert!((after - top).abs() < 0.5, "map top moved from {top} to {after}");
+    assert!((h.state().pane_fractions().0 - 0.48).abs() < 0.01);
+}

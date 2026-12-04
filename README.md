@@ -3,6 +3,8 @@
 A fast disk space analyser for Windows, written in Rust. Scanning only reads.
 Point it at a drive and see within seconds what takes up the space.
 
+- **Start screen:** one card per drive (local, then network) with how full it is; click one to scan. While the first scan runs, a progress card shows the phase, the count so far and a Stop button.
+- **Look:** Windows' own Segoe UI font and Segoe Fluent icons (folder and file icons, chevron expanders), loaded from `C:\Windows\Fonts`; nothing is bundled. If the fonts are missing, egui's font and plain-text markers are used. Scan options (walk folders, quick walk) are in the gear menu.
 - **Folder tree:** sortable by name, size, size on disk, file count and last modified, with "% of parent" bars.
 - **Treemap:** squarified, grouped by folder. Folders are neutral frames with a title strip, and gaps between groups get narrower with depth.
   Files have flat, muted colours by kind (video, images, AI models, archives, programs, ...), with a legend.
@@ -27,6 +29,8 @@ Point it at a drive and see within seconds what takes up the space.
 | Delete / Shift+Delete | Recycle Bin / permanent, after confirming |
 | Shift+F10 | Windows menu for the selection |
 | Ctrl+C / Ctrl+E | Copy path / show in Explorer |
+
+Windows sends Shift+Delete and Ctrl+C to the app as "cut" and "copy" commands, not as keys; disktree handles both forms.
 | Ctrl+L | Edit the path box |
 | F5 | Scan again |
 
@@ -47,7 +51,7 @@ Cost of the per-file stream query, measured on this PC (release build, directory
 
 If a stream query fails, the folder listing's figure is kept, and the status bar shows "N items: streams unreadable". The MFT reader counts streams at no extra cost.
 
-The **Restart as administrator** button relaunches disktree elevated with the same target. Windows shows its UAC prompt and you decide; if you decline, the window keeps running.
+The **Run as administrator** button relaunches disktree elevated with the same target. Windows shows its UAC prompt and you decide; if you decline, the window keeps running.
 Without admin rights a full-drive scan still works. Space it cannot see (system folders, `$MFT`, shadow copies)
 is shown as one `[not scanned: system & unreadable]` item, so the total still matches the drive.
 
@@ -93,11 +97,11 @@ cargo test --release
 | `tests/links.rs` | Hard links counted once (builder and real walk on a scratch folder). Junctions and directory symlinks are listed but not followed, including a junction loop. Known sizes and counts. |
 | `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Gaps and title strips, "smaller items" and folder-own-bytes blocks that add up to the parent, single-child folder chains, hit testing and the tile cap. |
 | `tests/streams.rs` | On a real NTFS scratch folder: a 10-byte file with a 1 MiB alternate stream and a hard link (counted once), a folder stream, and sparse and compressed files. Expected values come from `GetCompressedFileSizeW`. If the scratch folder is not NTFS, it prints SKIPPED instead of passing. |
-| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), and Shift+Delete of a scratch folder (gone on disk and from the totals). |
+| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), Shift+Delete of a scratch folder (gone on disk and from the totals), Shift+Delete and Ctrl+C as Windows sends them, and the map pane keeping its height over 120 frames. |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
-`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore. Its screenshots show real file names, so keep them local.
+`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen. Its screenshots show real file names, so keep them local.
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
@@ -111,7 +115,8 @@ src/volume.rs    raw $MFT reader (Windows I/O)
 src/walk.rs      parallel directory enumeration
 src/scan.rs      picks the scanner, progress, "not scanned" filler
 src/win.rs       elevation, drives, volume info, Explorer, time
-src/ui/          egui window (app.rs) and colours
+src/ui/          egui window (app.rs), colours, Windows fonts and icons
+src/shellmenu.rs the Windows Explorer right-click menu
 src/bin/disktree-cli.rs
 ```
 

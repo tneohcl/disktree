@@ -2,5 +2,6 @@
 
 pub mod app;
 pub mod colors;
+pub mod icons;
 
 pub use app::DiskTreeApp;
