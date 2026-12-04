@@ -43,6 +43,13 @@ pub struct DiskTreeApp {
     target: String,
     force_walk: bool,
     quick_walk: bool,
+    /// Folder-tree column widths as last drawn, the table width they were
+    /// drawn at, and a counter that restarts the table's own width memory
+    /// when the window is resized (so Name can take the new space).
+    col_w: [f32; 6],
+    tree_w: f32,
+    tree_gen: u32,
+    name_edge: Pos2,
     elevated: bool,
     running: Option<Running>,
     tree: Option<Tree>,
@@ -92,6 +99,10 @@ impl DiskTreeApp {
             target,
             force_walk: false,
             quick_walk: false,
+            col_w: [0.0; 6],
+            tree_w: 0.0,
+            tree_gen: 0,
+            name_edge: Pos2::ZERO,
             elevated: win::is_elevated(),
             running: None,
             tree: None,
@@ -126,6 +137,12 @@ impl DiskTreeApp {
     }
 
     /// Map height share and side-pane width share (for layout checks).
+    /// Folder-tree column widths as last drawn, and the middle of the Name
+    /// header's right edge (for the off-screen resize check).
+    pub fn tree_columns(&self) -> ([f32; 6], Pos2) {
+        (self.col_w, self.name_edge)
+    }
+
     pub fn pane_fractions(&self) -> (f32, f32) {
         (self.map_frac, self.side_frac)
     }
@@ -405,20 +422,35 @@ impl DiskTreeApp {
         let mut new_sort: Option<SortCol> = None;
         let weight = self.weight;
 
+        // Every column can be dragged. When the window (and so the table)
+        // changes width, Name takes the difference and the other columns keep
+        // the widths you gave them; Modified fills whatever is left.
+        let avail_w = ui.available_width();
+        if self.col_w[0] > 0.0 && self.tree_w > 0.0 && (avail_w - self.tree_w).abs() > 0.5 {
+            self.col_w[0] = (self.col_w[0] + avail_w - self.tree_w).max(220.0);
+            self.tree_gen = self.tree_gen.wrapping_add(1);
+        }
+        self.tree_w = avail_w;
+        let w = self.col_w;
+        let init = |i: usize, d: f32| if w[i] > 0.0 { w[i] } else { d };
+        let others: f32 = (1..5).map(|i| init(i, 90.0)).sum::<f32>() + 122.0 + 60.0;
+        // First draw: Name gets everything the other columns' defaults leave.
+        let name_col = Column::initial(if w[0] > 0.0 { w[0] } else { (avail_w - (84.0 + 84.0 + 110.0 + 80.0 + 120.0) - 60.0).max(220.0) });
         let mut tb = TableBuilder::new(ui)
-            .id_salt("tree")
+            .id_salt(("tree", self.tree_gen))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(Align::Center))
-            // The Name column is not resizable so it always takes the spare width.
-            .column(Column::remainder().at_least(220.0).clip(true).resizable(false))
-            .column(Column::initial(84.0).at_least(60.0))
-            .column(Column::initial(84.0).at_least(60.0))
-            .column(Column::initial(110.0).at_least(70.0))
-            .column(Column::initial(80.0).at_least(50.0))
-            .column(Column::initial(120.0).at_least(80.0))
+            .column(name_col.at_least(160.0).at_most((avail_w - others).max(160.0)).clip(true).resizable(true))
+            .column(Column::initial(init(1, 84.0)).at_least(60.0))
+            .column(Column::initial(init(2, 84.0)).at_least(60.0))
+            .column(Column::initial(init(3, 110.0)).at_least(70.0))
+            .column(Column::initial(init(4, 80.0)).at_least(50.0))
+            .column(Column::remainder().at_least(122.0))
             .min_scrolled_height(0.0);
+        let mut drawn_w = [0.0f32; 6];
+        let mut name_edge = Pos2::ZERO;
         if let Some(r) = scroll_row {
             tb = tb.scroll_to_row(r, Some(Align::Center));
         }
@@ -435,14 +467,31 @@ impl DiskTreeApp {
         let expanded = &self.expanded;
         let kinds = &self.kinds;
         tb.header(22.0, |mut h| {
-            h.col(|ui| hdr(ui, "Name", SortCol::Name, &mut new_sort));
-            h.col(|ui| hdr(ui, "Size", SortCol::Size, &mut new_sort));
-            h.col(|ui| hdr(ui, "On disk", SortCol::Alloc, &mut new_sort));
             h.col(|ui| {
+                drawn_w[0] = ui.max_rect().width();
+                name_edge = ui.max_rect().right_center();
+                hdr(ui, "Name", SortCol::Name, &mut new_sort)
+            });
+            h.col(|ui| {
+                drawn_w[1] = ui.max_rect().width();
+                hdr(ui, "Size", SortCol::Size, &mut new_sort)
+            });
+            h.col(|ui| {
+                drawn_w[2] = ui.max_rect().width();
+                hdr(ui, "On disk", SortCol::Alloc, &mut new_sort)
+            });
+            h.col(|ui| {
+                drawn_w[3] = ui.max_rect().width();
                 ui.label(RichText::new("% of parent").strong());
             });
-            h.col(|ui| hdr(ui, "Files", SortCol::Files, &mut new_sort));
-            h.col(|ui| hdr(ui, "Modified", SortCol::Modified, &mut new_sort));
+            h.col(|ui| {
+                drawn_w[4] = ui.max_rect().width();
+                hdr(ui, "Files", SortCol::Files, &mut new_sort)
+            });
+            h.col(|ui| {
+                drawn_w[5] = ui.max_rect().width();
+                hdr(ui, "Modified", SortCol::Modified, &mut new_sort)
+            });
         })
         .body(|body| {
             body.rows(ROW_H, rows.len(), |mut row| {
@@ -556,6 +605,10 @@ impl DiskTreeApp {
         });
         if let Some(f) = focus_to {
             self.focus = f;
+        }
+        if drawn_w[0] > 0.0 {
+            self.col_w = drawn_w;
+            self.name_edge = name_edge;
         }
         if let Some(c) = new_sort {
             if self.sort == c {

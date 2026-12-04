@@ -65,5 +65,34 @@ fn main() {
         save(&mut harness, "dragged_max");
         harness.set_size(egui::Vec2::new(w, h));
         save(&mut harness, "dragged_restored");
+
+        // Drag the Name column's right edge (NAME_DRAG px, default 100), then maximize and
+        // restore: Name should keep the extra 100 px and also take the new space.
+        let cols = |h: &Harness<'_, disktree::ui::DiskTreeApp>| h.state().tree_columns();
+        let (before, edge) = cols(&harness);
+        let x0 = edge.x + 4.0; // the resize line sits in the gap after the cell
+        let dx: f32 = std::env::var("NAME_DRAG").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0) / 10.0;
+        harness.hover_at(egui::pos2(x0, edge.y));
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton { pos: egui::pos2(x0, edge.y), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        harness.run_steps(2);
+        for k in 1..=10 {
+            harness.event(egui::Event::PointerMoved(egui::pos2(x0 + dx * k as f32, edge.y)));
+            harness.step();
+        }
+        harness.event(egui::Event::PointerButton { pos: egui::pos2(x0 + 10.0 * dx, edge.y), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        save(&mut harness, "name_dragged");
+        let after = cols(&harness).0;
+        harness.set_size(egui::Vec2::new(1920.0, 1040.0));
+        save(&mut harness, "name_max");
+        let maxed = cols(&harness).0;
+        harness.set_size(egui::Vec2::new(w, h));
+        save(&mut harness, "name_restored");
+        let back = cols(&harness).0;
+        let f = |c: [f32; 6]| c.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(" ");
+        println!("columns before   {}", f(before));
+        println!("name dragged     {}", f(after));
+        println!("maximized        {}", f(maxed));
+        println!("restored         {}", f(back));
     }
 }
