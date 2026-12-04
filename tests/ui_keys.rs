@@ -220,17 +220,22 @@ fn no_scan_starts_while_a_delete_runs() {
     let root = d.path().to_str().unwrap().to_string();
     let mut h = app(&root);
     slow_delete_of_small(&mut h);
-    // F5, and Enter in the path box: both refused while deleting.
+    let scans = h.state().scans_installed();
+    // F5, and Enter in the path box: both refused while deleting. (A scan of
+    // this tiny folder can finish within a frame, so count finished scans
+    // rather than asking whether one is running.)
     key(&mut h, Key::F5, Modifiers::NONE);
     assert!(!h.state().is_scanning(), "F5 started a scan during a delete");
     key(&mut h, Key::L, Modifiers::COMMAND);
     key(&mut h, Key::Enter, Modifiers::NONE);
     assert!(!h.state().is_scanning(), "Enter started a scan during a delete");
     wait(&mut h);
+    assert_eq!(h.state().scans_installed(), scans, "no scan ran during the delete");
     assert!(!d.path().join("small").exists());
+    key(&mut h, Key::Escape, Modifiers::NONE); // leave the path box
     key(&mut h, Key::F5, Modifiers::NONE);
-    assert!(h.state().is_scanning(), "F5 works again afterwards");
     wait(&mut h);
+    assert_eq!(h.state().scans_installed(), scans + 1, "F5 works again afterwards");
 }
 
 #[test]

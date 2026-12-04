@@ -297,6 +297,11 @@ impl DiskTreeApp {
         self.watch.is_some()
     }
 
+    /// How many scan results have been installed (for UI tests).
+    pub fn scans_installed(&self) -> u64 {
+        self.tree_id
+    }
+
     pub fn is_scanning(&self) -> bool {
         self.running.is_some()
     }
