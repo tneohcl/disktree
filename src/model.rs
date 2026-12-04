@@ -1,0 +1,531 @@
+//! The in-memory folder tree and its aggregation.
+//!
+//! Scanners add raw entries through [`TreeBuilder`]; [`TreeBuilder::finish`]
+//! links children, attaches orphans and computes subtree totals. The tree is
+//! an arena (`Vec<Node>` indexed by `u32`) so a multi-million entry volume
+//! stays compact and cache friendly.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// "No node" marker for parent / index fields.
+pub const NONE: u32 = u32::MAX;
+
+/// Bit flags on a [`Node`].
+pub mod flags {
+    /// Entry is a directory.
+    pub const DIR: u8 = 1;
+    /// Entry is a reparse point (junction, symlink, mount point, cloud placeholder...).
+    /// Directory reparse points are never followed.
+    pub const REPARSE: u8 = 2;
+    /// Extra hard link to a file already counted elsewhere: listed, but its bytes
+    /// are not added to any total.
+    pub const LINK_DUP: u8 = 4;
+    /// Sparse file.
+    pub const SPARSE: u8 = 8;
+    /// NTFS-compressed file.
+    pub const COMPRESSED: u8 = 16;
+    /// Directory could not be read (access denied, etc.).
+    pub const ERROR: u8 = 32;
+    /// Synthetic node made by the scanner (orphans bucket, unscanned space...).
+    pub const SYNTHETIC: u8 = 64;
+}
+
+/// One file or directory.
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    name_off: u32,
+    name_len: u32,
+    pub parent: u32,
+    children_start: u32,
+    children_len: u32,
+    pub flags: u8,
+    /// Index into [`Tree::exts`] (0 = no extension / directory).
+    pub ext: u32,
+    /// Own logical size (main data stream for files, 0 for directories).
+    pub size: u64,
+    /// Own size on disk (all streams for files; index blocks for directories).
+    pub alloc: u64,
+    /// Last-modified time of this entry, as a Windows FILETIME (100 ns since 1601).
+    pub mtime: u64,
+    /// Subtree totals, filled by [`TreeBuilder::finish`].
+    pub t_size: u64,
+    pub t_alloc: u64,
+    pub t_files: u64,
+    pub t_dirs: u64,
+    /// Newest mtime anywhere in the subtree.
+    pub t_mtime: u64,
+}
+
+impl Node {
+    pub fn is_dir(&self) -> bool {
+        self.flags & flags::DIR != 0
+    }
+    pub fn has(&self, f: u8) -> bool {
+        self.flags & f != 0
+    }
+}
+
+/// How a tree was produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScanMode {
+    /// Read the NTFS master file table directly (needs admin).
+    #[default]
+    Mft,
+    /// Enumerated directories one by one.
+    Walk,
+    /// Built in memory (tests).
+    Synthetic,
+}
+
+impl ScanMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScanMode::Mft => "MFT",
+            ScanMode::Walk => "directory walk",
+            ScanMode::Synthetic => "synthetic",
+        }
+    }
+}
+
+/// Facts about the scan itself.
+#[derive(Clone, Debug, Default)]
+pub struct ScanStats {
+    pub mode: ScanMode,
+    pub elapsed: Duration,
+    /// Directories that could not be read.
+    pub errors: u64,
+    /// Entries whose parent could not be found (MFT only).
+    pub orphans: u64,
+    /// Why the scanner fell back from MFT to a walk, if it did.
+    pub note: Option<String>,
+    /// Capacity of the scanned volume, when a whole drive was scanned.
+    pub volume: Option<VolumeInfo>,
+}
+
+/// Capacity numbers as Windows reports them (drive Properties).
+#[derive(Clone, Debug, Default)]
+pub struct VolumeInfo {
+    pub total: u64,
+    pub free: u64,
+    pub cluster: u64,
+    pub fs: String,
+}
+
+impl VolumeInfo {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+}
+
+/// What a scanner knows about one entry before it is linked into the tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Entry {
+    pub is_dir: bool,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: u64,
+    /// Extra [`flags`] (DIR is set from `is_dir`).
+    pub flags: u8,
+}
+
+impl Entry {
+    pub fn file(size: u64, alloc: u64) -> Self {
+        Entry { size, alloc, ..Default::default() }
+    }
+    pub fn dir() -> Self {
+        Entry { is_dir: true, ..Default::default() }
+    }
+}
+
+/// Finished, aggregated tree.
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    names: String,
+    children: Vec<u32>,
+    /// Extension table; index 0 is "" (no extension).
+    pub exts: Vec<String>,
+    pub root: u32,
+    pub stats: ScanStats,
+}
+
+/// Per-extension totals.
+#[derive(Clone, Debug, Default)]
+pub struct ExtStat {
+    pub ext: u32,
+    pub size: u64,
+    pub alloc: u64,
+    pub files: u64,
+}
+
+impl Tree {
+    pub fn node(&self, i: u32) -> &Node {
+        &self.nodes[i as usize]
+    }
+
+    pub fn name(&self, i: u32) -> &str {
+        let n = &self.nodes[i as usize];
+        &self.names[n.name_off as usize..(n.name_off + n.name_len) as usize]
+    }
+
+    /// Children of `i`, sorted by subtree size (largest first).
+    pub fn children(&self, i: u32) -> &[u32] {
+        let n = &self.nodes[i as usize];
+        &self.children[n.children_start as usize..(n.children_start + n.children_len) as usize]
+    }
+
+    pub fn ext_name(&self, i: u32) -> &str {
+        &self.exts[self.nodes[i as usize].ext as usize]
+    }
+
+    /// Full path, e.g. `C:\Users\me\file.txt`.
+    pub fn path(&self, i: u32) -> String {
+        let mut parts = Vec::new();
+        let mut cur = i;
+        while cur != NONE {
+            parts.push(self.name(cur));
+            if cur == self.root {
+                break;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        parts.reverse();
+        let mut out = String::new();
+        for p in parts {
+            if !out.is_empty() && !out.ends_with('\\') {
+                out.push('\\');
+            }
+            out.push_str(p);
+        }
+        out
+    }
+
+    /// Ancestors of `i` from the root down to `i` itself.
+    pub fn ancestry(&self, i: u32) -> Vec<u32> {
+        let mut v = vec![i];
+        let mut cur = i;
+        while cur != self.root {
+            cur = self.nodes[cur as usize].parent;
+            if cur == NONE {
+                break;
+            }
+            v.push(cur);
+        }
+        v.reverse();
+        v
+    }
+
+    /// The `n` largest files (counted links only), largest first.
+    pub fn largest_files(&self, n: usize, by_alloc: bool) -> Vec<u32> {
+        let key = |i: &u32| {
+            let nd = &self.nodes[*i as usize];
+            if by_alloc { nd.t_alloc } else { nd.t_size }
+        };
+        let mut files: Vec<u32> = (0..self.nodes.len() as u32)
+            .filter(|&i| {
+                let nd = &self.nodes[i as usize];
+                !nd.is_dir() && !nd.has(flags::LINK_DUP) && !nd.has(flags::SYNTHETIC)
+            })
+            .collect();
+        if files.len() > n {
+            files.select_nth_unstable_by(n, |a, b| key(b).cmp(&key(a)));
+            files.truncate(n);
+        }
+        files.sort_by(|a, b| key(b).cmp(&key(a)));
+        files
+    }
+
+    /// Totals per extension, largest (by size on disk) first.
+    pub fn ext_summary(&self) -> Vec<ExtStat> {
+        let mut stats: Vec<ExtStat> =
+            (0..self.exts.len() as u32).map(|e| ExtStat { ext: e, ..Default::default() }).collect();
+        for nd in &self.nodes {
+            if nd.is_dir() || nd.has(flags::SYNTHETIC) {
+                continue;
+            }
+            let s = &mut stats[nd.ext as usize];
+            s.size += nd.t_size;
+            s.alloc += nd.t_alloc;
+            s.files += 1;
+        }
+        stats.retain(|s| s.files > 0);
+        stats.sort_by(|a, b| b.alloc.cmp(&a.alloc).then(b.size.cmp(&a.size)));
+        stats
+    }
+
+    /// Re-sort every child list with `cmp` (used by the UI's column sort).
+    pub fn sort_children_by<F>(&mut self, mut cmp: F)
+    where
+        F: FnMut(&Tree, u32, u32) -> std::cmp::Ordering,
+    {
+        let mut children = std::mem::take(&mut self.children);
+        for i in 0..self.nodes.len() {
+            let n = &self.nodes[i];
+            let s = n.children_start as usize;
+            let e = s + n.children_len as usize;
+            children[s..e].sort_by(|&a, &b| cmp(self, a, b));
+        }
+        self.children = children;
+    }
+}
+
+/// File extension (lower case, without the dot) or "" when there is none.
+pub fn extension_of(name: &str) -> String {
+    match name.rfind('.') {
+        Some(p) if p > 0 && p + 1 < name.len() && name.len() - p - 1 <= 16 => {
+            name[p + 1..].to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Collects entries from a scanner and turns them into a [`Tree`].
+pub struct TreeBuilder {
+    nodes: Vec<Node>,
+    names: String,
+    exts: Vec<String>,
+    ext_map: HashMap<String, u32>,
+}
+
+impl TreeBuilder {
+    /// New builder whose root (index 0) is a directory called `root_name`
+    /// (e.g. `C:\`).
+    pub fn new(root_name: &str) -> Self {
+        let mut b = TreeBuilder {
+            nodes: Vec::new(),
+            names: String::new(),
+            exts: vec![String::new()],
+            ext_map: HashMap::new(),
+        };
+        b.push(NONE, root_name, Entry::dir());
+        b
+    }
+
+    pub fn with_capacity(root_name: &str, n: usize) -> Self {
+        let mut b = Self::new(root_name);
+        b.nodes.reserve(n);
+        b.names.reserve(n * 12);
+        b
+    }
+
+    pub const ROOT: u32 = 0;
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Set the root's own values (e.g. its mtime or index size).
+    pub fn set_root_entry(&mut self, e: Entry) {
+        let r = &mut self.nodes[0];
+        r.size = e.size;
+        r.alloc = e.alloc;
+        r.mtime = e.mtime;
+        r.flags |= e.flags & !flags::DIR;
+    }
+
+    /// Add an entry under `parent` (may be [`NONE`] and set later with
+    /// [`TreeBuilder::set_parent`]). Returns its index.
+    pub fn add(&mut self, parent: u32, name: &str, e: Entry) -> u32 {
+        self.push(parent, name, e)
+    }
+
+    pub fn set_parent(&mut self, node: u32, parent: u32) {
+        self.nodes[node as usize].parent = parent;
+    }
+
+    /// Add flag bits to an existing node.
+    pub fn mark(&mut self, node: u32, f: u8) {
+        self.nodes[node as usize].flags |= f;
+    }
+
+    /// Reopen a finished tree to add entries (totals are recomputed by `finish`).
+    pub fn reopen(tree: Tree) -> (Self, ScanStats) {
+        let mut ext_map = HashMap::new();
+        for (i, e) in tree.exts.iter().enumerate().skip(1) {
+            ext_map.insert(e.clone(), i as u32);
+        }
+        (TreeBuilder { nodes: tree.nodes, names: tree.names, exts: tree.exts, ext_map }, tree.stats)
+    }
+
+    fn push(&mut self, parent: u32, name: &str, e: Entry) -> u32 {
+        let idx = self.nodes.len() as u32;
+        let ext = if e.is_dir { 0 } else { self.ext_id(name) };
+        let name_off = self.names.len() as u32;
+        self.names.push_str(name);
+        let mut fl = e.flags;
+        if e.is_dir {
+            fl |= flags::DIR;
+        } else {
+            fl &= !flags::DIR;
+        }
+        self.nodes.push(Node {
+            name_off,
+            name_len: name.len() as u32,
+            parent,
+            flags: fl,
+            ext,
+            size: e.size,
+            alloc: e.alloc,
+            mtime: e.mtime,
+            ..Default::default()
+        });
+        idx
+    }
+
+    fn ext_id(&mut self, name: &str) -> u32 {
+        let e = extension_of(name);
+        if e.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.ext_map.get(&e) {
+            return id;
+        }
+        let id = self.exts.len() as u32;
+        self.exts.push(e.clone());
+        self.ext_map.insert(e, id);
+        id
+    }
+
+    /// Link children, attach anything unreachable to an `[orphaned]` folder
+    /// under the root, aggregate totals and sort children by size.
+    pub fn finish(mut self, stats: ScanStats) -> Tree {
+        let mut stats = stats;
+        let n = self.nodes.len();
+        // Anything with no valid parent goes to the orphans bucket.
+        let mut orphan_dir = NONE;
+        for i in 1..n {
+            let p = self.nodes[i].parent;
+            let bad = p == NONE
+                || p as usize >= n
+                || p as usize == i
+                || self.nodes[p as usize].flags & flags::DIR == 0;
+            if bad {
+                if orphan_dir == NONE {
+                    orphan_dir = self.push(0, "[orphaned]", Entry { flags: flags::SYNTHETIC, ..Entry::dir() });
+                }
+                self.nodes[i].parent = orphan_dir;
+                stats.orphans += 1;
+            }
+        }
+
+        let mut tree = self.link();
+        // Cycles (corrupt metadata) leave nodes unreachable from the root.
+        let order = tree.dfs_order();
+        if order.len() < tree.nodes.len() {
+            let mut seen = vec![false; tree.nodes.len()];
+            for &i in &order {
+                seen[i as usize] = true;
+            }
+            let mut b = TreeBuilder {
+                nodes: std::mem::take(&mut tree.nodes),
+                names: std::mem::take(&mut tree.names),
+                exts: std::mem::take(&mut tree.exts),
+                ext_map: HashMap::new(),
+            };
+            let mut od = if orphan_dir != NONE && seen[orphan_dir as usize] { orphan_dir } else { NONE };
+            if od == NONE {
+                od = b.push(0, "[orphaned]", Entry { flags: flags::SYNTHETIC, ..Entry::dir() });
+                seen.push(true);
+            }
+            for (i, s) in seen.iter().enumerate() {
+                if !s {
+                    b.nodes[i].parent = od;
+                    stats.orphans += 1;
+                }
+            }
+            tree = b.link();
+        }
+
+        tree.aggregate();
+        tree.sort_children_by(|t, a, b| {
+            let (na, nb) = (t.node(a), t.node(b));
+            nb.t_size.cmp(&na.t_size).then(nb.t_alloc.cmp(&na.t_alloc))
+        });
+        tree.stats = stats;
+        tree
+    }
+
+    fn link(self) -> Tree {
+        let n = self.nodes.len();
+        let mut nodes = self.nodes;
+        let mut counts = vec![0u32; n];
+        for nd in nodes.iter().skip(1) {
+            counts[nd.parent as usize] += 1;
+        }
+        let mut start = 0u32;
+        for (i, nd) in nodes.iter_mut().enumerate() {
+            nd.children_start = start;
+            nd.children_len = 0;
+            start += counts[i];
+        }
+        let mut children = vec![0u32; start as usize];
+        for i in 1..n {
+            let p = nodes[i].parent as usize;
+            let slot = nodes[p].children_start + nodes[p].children_len;
+            children[slot as usize] = i as u32;
+            nodes[p].children_len += 1;
+        }
+        Tree { nodes, names: self.names, children, exts: self.exts, root: 0, stats: ScanStats::default() }
+    }
+}
+
+impl Tree {
+    /// Pre-order indices of every node reachable from the root.
+    fn dfs_order(&self) -> Vec<u32> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![self.root];
+        seen[self.root as usize] = true;
+        while let Some(i) = stack.pop() {
+            order.push(i);
+            for &c in self.children(i) {
+                if !seen[c as usize] {
+                    seen[c as usize] = true;
+                    stack.push(c);
+                }
+            }
+        }
+        order
+    }
+
+    fn aggregate(&mut self) {
+        let order = self.dfs_order();
+        for &i in &order {
+            let nd = &mut self.nodes[i as usize];
+            if nd.flags & flags::DIR != 0 {
+                nd.t_size = nd.size;
+                nd.t_alloc = nd.alloc;
+                nd.t_files = 0;
+                nd.t_dirs = 0;
+            } else if nd.flags & flags::LINK_DUP != 0 {
+                nd.t_size = 0;
+                nd.t_alloc = 0;
+                nd.t_files = 1;
+                nd.t_dirs = 0;
+            } else {
+                nd.t_size = nd.size;
+                nd.t_alloc = nd.alloc;
+                nd.t_files = if nd.flags & flags::SYNTHETIC != 0 { 0 } else { 1 };
+                nd.t_dirs = 0;
+            }
+            nd.t_mtime = nd.mtime;
+        }
+        for &i in order.iter().rev() {
+            if i == self.root {
+                continue;
+            }
+            let c = self.nodes[i as usize].clone();
+            let p = &mut self.nodes[c.parent as usize];
+            p.t_size += c.t_size;
+            p.t_alloc += c.t_alloc;
+            p.t_files += c.t_files;
+            p.t_dirs += c.t_dirs + if c.flags & flags::DIR != 0 && c.flags & flags::SYNTHETIC == 0 { 1 } else { 0 };
+            p.t_mtime = p.t_mtime.max(c.t_mtime);
+        }
+    }
+}

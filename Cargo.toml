@@ -1,0 +1,44 @@
+[package]
+name = "disktree"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, read-only disk space analyser for Windows: NTFS MFT reader, folder tree and treemap"
+license = "MIT"
+default-run = "disktree"
+
+[lib]
+name = "disktree"
+path = "src/lib.rs"
+
+[[bin]]
+name = "disktree"
+path = "src/main.rs"
+
+[[bin]]
+name = "disktree-cli"
+path = "src/bin/disktree-cli.rs"
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+eframe = "0.38.0"
+egui_extras = "0.38.0"
+rayon = "1.12.0"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Time",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
