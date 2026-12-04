@@ -287,9 +287,12 @@ impl DiskTreeApp {
                     )
                     .clicked()
                 {
-                    let arg = format!("\"{}\"", self.target);
-                    if win::relaunch_as_admin(&arg) {
+                    // Quoted per Windows rules, so `C:\` and paths with spaces
+                    // reach the new process unchanged.
+                    if win::relaunch_as_admin(&[&self.target]) {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.error = Some("Administrator restart was cancelled; still running without admin rights.".into());
                     }
                 }
             });

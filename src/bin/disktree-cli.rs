@@ -10,6 +10,13 @@ use disktree::model::flags;
 use disktree::scan::{Progress, ScanRequest, counted_alloc, scan};
 
 fn main() {
+    // Hidden, for tests: echo the arguments exactly as received, one per line.
+    if std::env::args().nth(1).as_deref() == Some("--print-args") {
+        for a in std::env::args().skip(2) {
+            println!("[{a}]");
+        }
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let mut req = ScanRequest::default();
     let mut top = 10usize;

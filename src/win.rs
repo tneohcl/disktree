@@ -110,9 +110,47 @@ pub fn show_in_explorer(path: &str) {
     }
 }
 
-/// Start this program again elevated. Windows shows its UAC prompt; the
-/// user decides. Returns false if the prompt was declined or failed.
-pub fn relaunch_as_admin(args: &str) -> bool {
+/// Quote one argument so that Windows' command-line parsing
+/// (`CommandLineToArgvW`, and the MSVC / Rust runtime rules) gives it back
+/// unchanged. Backslashes are literal except before a quote, so a run of
+/// backslashes is doubled only where a quote follows it, including the
+/// closing quote: `C:\` becomes `"C:\\"` when quoting is needed.
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{0B}', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+/// A command line (arguments only) for `args`, each quoted with [`quote_arg`].
+pub fn command_line(args: &[&str]) -> String {
+    args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// Start this program again elevated with `args`. Windows shows its UAC
+/// prompt; the user decides. Returns false if the prompt was declined or
+/// failed, and the caller keeps running.
+pub fn relaunch_as_admin(args: &[&str]) -> bool {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return false,
@@ -122,7 +160,7 @@ pub fn relaunch_as_admin(args: &str) -> bool {
             None,
             &HSTRING::from("runas"),
             &HSTRING::from(exe.as_os_str()),
-            &HSTRING::from(args),
+            &HSTRING::from(command_line(args)),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
