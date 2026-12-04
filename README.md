@@ -4,7 +4,10 @@ A fast, **read-only** disk space analyser for Windows, written in Rust.
 Point it at a drive and see within seconds what takes up the space.
 
 - **Folder tree:** sortable by name, size, size on disk, file count and last modified, with "% of parent" bars.
-- **Treemap:** squarified, coloured by kind of file (video, images, AI models, archives, programs, ...).
+- **Treemap:** squarified, grouped by folder. Folders are neutral frames with a title strip, and gaps between groups get narrower with depth.
+  Files have flat, muted colours by kind (video, images, AI models, archives, programs, ...), with a legend.
+  Items too small to draw are combined into hatched "smaller items" blocks. These exist only on screen and add up to the folder's total.
+  Hover brightens a tile and outlines its folder; the selection has a cyan outline.
   Click a tile to select it, double-click to zoom in, use the breadcrumb or **Up** to zoom out.
 - **Largest files** and **By file type** lists.
 - **Show in Explorer** and **Copy path** on every item: right-click it, or press Ctrl+C for the selection.
@@ -16,9 +19,19 @@ disktree never deletes, moves or changes anything.
 | | When | How |
 |---|---|---|
 | **MFT reader** | elevated, NTFS drive root | Opens `\\.\C:` read-only, finds `$MFT` from record 0, streams it in 16 MB sequential reads, and parses FILE records on all cores. No directory walk. |
-| **Directory walk** | not elevated, a sub-folder, or not NTFS | Parallel (rayon) enumeration with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` in 256 KB batches. This is the same batched listing as `FindFirstFileEx` + `FIND_FIRST_EX_LARGE_FETCH`, but each entry also carries its size on disk and file ID. |
+| **Directory walk** | not elevated, a sub-folder, or not NTFS | Parallel enumeration (at most 8 threads) with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` in 256 KB batches. This is the same batched listing as `FindFirstFileEx` + `FIND_FIRST_EX_LARGE_FETCH`, but each entry also carries its size on disk and file ID. Each file is then opened for attributes only and asked for its streams (`FileStreamInfo`), so size on disk includes alternate data streams. **Quick walk** (`--quick`) skips that step. |
 
-The **Restart as administrator** button relaunches disktree elevated. Windows shows its UAC prompt and you decide.
+Cost of the per-file stream query, measured on this PC (release build, directory walk):
+
+| Drive | Quick walk | With streams | Found |
+|---|---|---|---|
+| C: (NVMe, 728k files) | 2.9–3.1 s | 10.4–10.9 s | +51 MB |
+| E: (SSD, 569k files) | 3.3 s | 11.1 s | +2 MB |
+| D: (HDD, 183k files) | 0.5 s | 67 s cold, 1.7 s warm | +6 MB |
+
+If a stream query fails, the folder listing's figure is kept, and the status bar shows "N items: streams unreadable". The MFT reader counts streams at no extra cost.
+
+The **Restart as administrator** button relaunches disktree elevated with the same target. Windows shows its UAC prompt and you decide; if you decline, the window keeps running.
 Without admin rights a full-drive scan still works. Space it cannot see (system folders, `$MFT`, shadow copies)
 is shown as one `[not scanned: system & unreadable]` item, so the total still matches the drive.
 
@@ -36,7 +49,7 @@ is shown as one `[not scanned: system & unreadable]` item, so the total still ma
   - The walk counts the first name met breadth-first. It spots repeats by file ID.
 
   The other names are marked "hard link, counted elsewhere".
-- **Junctions, symlinks and mount points** are listed (↪) but never entered, so nothing is counted twice and loops are impossible.
+- **Junctions, symlinks and mount points** are listed ("link, not followed") but never entered, so nothing is counted twice and loops are impossible.
 - **NTFS metadata** (`$MFT`, `$LogFile`, `$Secure`, ...) appears under the root in MFT mode, as part of the used space.
 
 ## Build and run
@@ -46,6 +59,7 @@ cargo build --release
 .\target\release\disktree.exe C:          # window, scans C: at start
 .\target\release\disktree-cli.exe C:      # console summary
 .\target\release\disktree-cli.exe D:\_DEV --walk --top 20
+.	argetelease\disktree-cli.exe C: --quick       # walk without stream queries
 ```
 
 Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binaries have no runtime dependencies.
@@ -60,8 +74,12 @@ cargo test --release
 |---|---|
 | `tests/aggregate.rs` | Totals rolled up to every ancestor, directory index bytes, sort order, orphans and parent cycles, per-extension summary, largest files, paths, formatting. |
 | `tests/links.rs` | Hard links counted once (builder and real walk on a scratch folder). Junctions and directory symlinks are listed but not followed, including a junction loop. Known sizes and counts. |
-| `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Also hit testing and the tile cap. |
-| `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, and the tree built from records (links, junction, stale parent → orphan). |
+| `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Gaps and title strips, "smaller items" and folder-own-bytes blocks that add up to the parent, single-child folder chains, hit testing and the tile cap. |
+| `tests/streams.rs` | On a real NTFS scratch folder: a 10-byte file with a 1 MiB alternate stream and a hard link (counted once), a folder stream, and sparse and compressed files. Expected values come from `GetCompressedFileSizeW`. If the scratch folder is not NTFS, it prints SKIPPED instead of passing. |
+| `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. |
+| `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
+
+`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore. Its screenshots show real file names, so keep them local.
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
