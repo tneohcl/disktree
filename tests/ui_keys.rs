@@ -1,7 +1,9 @@
 //! The real window, driven off-screen (no GPU, no UAC): keyboard moves,
 //! the delete dialog, and a permanent delete of a scratch file.
 
+use disktree::session::Disk;
 use disktree::ui::DiskTreeApp;
+use std::sync::Arc;
 use eframe::egui::{self, Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -9,10 +11,20 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 fn app(path: &str) -> Harness<'static, DiskTreeApp> {
+    app_with(path, Disk::default())
+}
+
+fn app_with(path: &str, disk: Disk) -> Harness<'static, DiskTreeApp> {
     let p = path.to_string();
-    let mut h = Harness::builder().with_size([1200.0, 800.0]).build_eframe(move |cc| DiskTreeApp::new(cc, Some(p.clone())));
+    let mut h = Harness::builder().with_size([1200.0, 800.0]).build_eframe(move |cc| DiskTreeApp::with_disk(cc, Some(p.clone()), disk.clone()));
     wait(&mut h);
     h
+}
+
+/// Files under the scanned root.
+fn files(h: &Harness<'static, DiskTreeApp>) -> u64 {
+    let t = h.state().session().tree().unwrap();
+    t.node(t.root).t_files
 }
 
 fn wait(h: &mut Harness<'static, DiskTreeApp>) {
@@ -93,7 +105,7 @@ fn shift_delete_removes_permanently_after_confirming() {
     let d = fixture();
     let root = d.path().to_str().unwrap().to_string();
     let mut h = app(&root);
-    let before = h.state().root_files();
+    let before = files(&h);
     key(&mut h, Key::End, Modifiers::NONE); // "small"
     key(&mut h, Key::Delete, Modifiers::SHIFT);
     assert_eq!(h.state().delete_pending(), Some((format!("{root}\\small"), true)));
@@ -101,7 +113,7 @@ fn shift_delete_removes_permanently_after_confirming() {
     h.run_steps(2);
     wait(&mut h);
     assert!(!d.path().join("small").exists(), "folder deleted on disk");
-    assert_eq!(h.state().root_files(), before - 1, "and taken out of the tree");
+    assert_eq!(files(&h), before - 1, "and taken out of the tree");
     assert_eq!(sel(&h), format!("{root}\\"), "selection moves to the parent");
 }
 
@@ -204,170 +216,48 @@ fn cut_in_the_path_box_is_not_a_delete() {
     assert!(d.path().join("small").exists());
 }
 
+/// A real delete that waits first, so a test can act while it runs.
+fn slow_disk() -> Disk {
+    Disk {
+        delete: Arc::new(|p, perm| {
+            std::thread::sleep(Duration::from_millis(1500));
+            disktree::win::delete_path(p, perm)
+        }),
+        ..Disk::default()
+    }
+}
+
 /// Start a slow permanent delete of `small` and return once it is running.
 fn slow_delete_of_small(h: &mut Harness<'static, DiskTreeApp>) {
-    h.state_mut().set_delete_delay(Duration::from_millis(1500));
     key(h, Key::End, Modifiers::NONE);
     key(h, Key::Delete, Modifiers::SHIFT);
     h.get_by_label("Delete permanently").click();
     h.run_steps(2);
-    assert!(h.state().is_deleting());
+    assert!(h.state().session().deleting().is_some());
 }
 
 #[test]
 fn no_scan_starts_while_a_delete_runs() {
     let d = fixture();
     let root = d.path().to_str().unwrap().to_string();
-    let mut h = app(&root);
+    let mut h = app_with(&root, slow_disk());
     slow_delete_of_small(&mut h);
-    let scans = h.state().scans_installed();
+    let scans = h.state().session().generation();
     // F5, and Enter in the path box: both refused while deleting. (A scan of
     // this tiny folder can finish within a frame, so count finished scans
     // rather than asking whether one is running.)
     key(&mut h, Key::F5, Modifiers::NONE);
-    assert!(!h.state().is_scanning(), "F5 started a scan during a delete");
+    assert!(h.state().session().scanning().is_none(), "F5 started a scan during a delete");
     key(&mut h, Key::L, Modifiers::COMMAND);
     key(&mut h, Key::Enter, Modifiers::NONE);
-    assert!(!h.state().is_scanning(), "Enter started a scan during a delete");
+    assert!(h.state().session().scanning().is_none(), "Enter started a scan during a delete");
     wait(&mut h);
-    assert_eq!(h.state().scans_installed(), scans, "no scan ran during the delete");
+    assert_eq!(h.state().session().generation(), scans, "no scan ran during the delete");
     assert!(!d.path().join("small").exists());
     key(&mut h, Key::Escape, Modifiers::NONE); // leave the path box
     key(&mut h, Key::F5, Modifiers::NONE);
     wait(&mut h);
-    assert_eq!(h.state().scans_installed(), scans + 1, "F5 works again afterwards");
-}
-
-#[test]
-fn a_delete_finishing_after_a_new_scan_leaves_the_new_tree_alone() {
-    let d = fixture();
-    let root = d.path().to_str().unwrap().to_string();
-    let other = tempfile::tempdir().unwrap();
-    for i in 0..3 {
-        fs::write(other.path().join(format!("f{i}.bin")), vec![9u8; 1000]).unwrap();
-    }
-    let mut h = app(&root);
-    slow_delete_of_small(&mut h);
-    // A scan that slipped through (any route): the tree is replaced.
-    h.state_mut().install_scan_now(other.path().to_str().unwrap());
-    let files = h.state().root_files();
-    wait(&mut h);
-    assert!(!d.path().join("small").exists(), "the delete itself ran");
-    assert_eq!(h.state().root_files(), files, "the new tree was not touched");
-    assert_eq!(h.state().selected_path(), Some(format!("{}\\", other.path().to_str().unwrap())));
-    assert!(h.state().notice().unwrap_or_default().contains("F5"), "{:?}", h.state().notice());
-}
-
-#[test]
-fn windows_menu_follows_the_delete_rules() {
-    let d = fixture();
-    let root = d.path().to_str().unwrap().to_string();
-    let mut h = app(&root);
-    assert_eq!(h.state().menu_guarded(), Some(true), "the scanned root: no Delete / Cut / Rename");
-    key(&mut h, Key::End, Modifiers::NONE);
-    assert_eq!(h.state().menu_guarded(), Some(false), "an ordinary folder keeps them");
-    slow_delete_of_small(&mut h);
-    key(&mut h, Key::Home, Modifiers::NONE);
-    key(&mut h, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(h.state().menu_guarded(), Some(true), "while a delete runs");
-    wait(&mut h);
-}
-
-mod after_a_windows_command {
-    use super::*;
-    use disktree::ui::app::Probe;
-
-    fn setup(probe: impl Fn(&str) -> Probe + Send + Sync + 'static) -> (tempfile::TempDir, Harness<'static, DiskTreeApp>, String) {
-        let d = fixture();
-        let root = d.path().to_str().unwrap().to_string();
-        let mut h = app(&root);
-        h.state_mut().set_probe(probe, Duration::from_millis(300));
-        key(&mut h, Key::End, Modifiers::NONE); // "small"
-        (d, h, root)
-    }
-
-    fn run(h: &mut Harness<'static, DiskTreeApp>, verb: &str) {
-        let ctx = h.ctx.clone();
-        h.state_mut().after_windows_command(&ctx, verb);
-        let start = Instant::now();
-        while h.state().is_watching() {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            h.step();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        h.run_steps(2);
-    }
-
-    #[test]
-    fn deleted_and_not_found_leaves_the_tree() {
-        let (_d, mut h, root) = setup(|_| Probe::Missing);
-        let before = h.state().root_files();
-        run(&mut h, "delete");
-        assert_eq!(h.state().root_files(), before - 1);
-        assert_eq!(sel(&h), format!("{root}\\"));
-    }
-
-    #[test]
-    fn access_denied_or_network_down_keeps_the_item() {
-        let (_d, mut h, root) = setup(|_| Probe::Failed("Access is denied. (os error 5)".into()));
-        let before = h.state().root_files();
-        run(&mut h, "delete");
-        assert_eq!(h.state().root_files(), before, "an error is not proof of deletion");
-        assert_eq!(sel(&h), format!("{root}\\small"));
-        assert!(h.state().notice().unwrap().contains("Couldn't check"));
-    }
-
-    #[test]
-    fn a_share_that_drops_for_a_moment_then_answers_keeps_the_item() {
-        let calls = std::sync::atomic::AtomicU32::new(0);
-        let (_d, mut h, _root) = setup(move |_| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
-                Probe::Failed("The network name cannot be found. (os error 67)".into())
-            } else {
-                Probe::Present
-            }
-        });
-        let before = h.state().root_files();
-        run(&mut h, "properties");
-        assert_eq!(h.state().root_files(), before);
-        assert_eq!(h.state().notice(), None);
-    }
-
-    #[test]
-    fn renamed_or_moved_is_not_counted_as_deleted() {
-        let (_d, mut h, _root) = setup(|_| Probe::Missing);
-        let before = h.state().root_files();
-        run(&mut h, "rename");
-        assert_eq!(h.state().root_files(), before, "the data still exists somewhere");
-        assert!(h.state().notice().unwrap().contains("F5"));
-    }
-
-    #[test]
-    fn an_answer_after_a_rescan_is_dropped() {
-        let other = tempfile::tempdir().unwrap();
-        fs::write(other.path().join("x.bin"), vec![1u8; 10]).unwrap();
-        let (_d, mut h, _root) = setup(|_| {
-            std::thread::sleep(Duration::from_millis(200));
-            Probe::Missing
-        });
-        let ctx = h.ctx.clone();
-        h.state_mut().after_windows_command(&ctx, "delete");
-        h.state_mut().install_scan_now(other.path().to_str().unwrap());
-        let files = h.state().root_files();
-        std::thread::sleep(Duration::from_millis(400));
-        h.run_steps(4);
-        assert!(!h.state().is_watching());
-        assert_eq!(h.state().root_files(), files);
-    }
-
-    #[test]
-    fn probe_of_real_paths() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().to_str().unwrap();
-        assert_eq!(disktree::ui::app::probe_path(p), Probe::Present);
-        assert_eq!(disktree::ui::app::probe_path(&format!("{p}\\nope")), Probe::Missing);
-        assert_eq!(disktree::ui::app::probe_path(&format!("{p}\\nope\\deeper")), Probe::Missing, "path not found too");
-    }
+    assert_eq!(h.state().session().generation(), scans + 1, "F5 works again afterwards");
 }
 
 #[test]

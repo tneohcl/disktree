@@ -1,8 +1,9 @@
-use super::colors::{Kind, kind_of, node_kinds, token};
+use super::colors::{Kind, kind_of, token};
 use super::icons;
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
-use crate::scan::{Progress, ScanRequest, counted_alloc, normalise, scan};
+use crate::scan::{ScanRequest, counted_alloc, normalise};
+use crate::session::{Disk, Event, Session};
 use crate::treemap::{self, LayoutOpts, Rect as TRect, Smaller, Tile, TileKind, Weight};
 use crate::win;
 use eframe::egui::{
@@ -10,9 +11,8 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ACCENT: Color32 = token::SELECT;
 const ROW_H: f32 = 24.0;
@@ -36,54 +36,6 @@ enum SideTab {
     Types,
 }
 
-struct Running {
-    progress: Arc<Progress>,
-    rx: crossbeam_channel::Receiver<Result<Tree, String>>,
-    started: Instant,
-    path: String,
-}
-
-/// What a check of a path on disk found.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Probe {
-    Present,
-    /// Windows says it does not exist (file or path not found).
-    Missing,
-    /// Could not tell: access denied, network down, ...
-    Failed(String),
-}
-
-/// Look at `path` without following links.
-pub fn probe_path(path: &str) -> Probe {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Probe::Present,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
-        Err(e) => Probe::Failed(e.to_string()),
-    }
-}
-
-type ProbeFn = Arc<dyn Fn(&str) -> Probe + Send + Sync>;
-
-/// After a Windows menu command: a worker watches whether the item left
-/// its path.
-struct Watch {
-    tree_id: u64,
-    node: u32,
-    path: String,
-    verb: String,
-    rx: crossbeam_channel::Receiver<Probe>,
-}
-
-/// A delete running on a worker thread.
-struct Deleting {
-    /// The tree `node` belongs to (see `DiskTreeApp::tree_id`).
-    tree_id: u64,
-    node: u32,
-    path: String,
-    permanent: bool,
-    rx: crossbeam_channel::Receiver<Result<bool, String>>,
-}
-
 pub struct DiskTreeApp {
     /// Drives for the picker; refreshed on a worker thread because network
     /// drives can take seconds to answer.
@@ -95,18 +47,8 @@ pub struct DiskTreeApp {
     menu_req: Option<u32>,
     /// Item waiting for confirmation before it is deleted (node, permanent).
     delete_ask: Option<(u32, bool)>,
-    deleting: Option<Deleting>,
-    /// After a Windows menu command: see whether the item left its path.
-    watch: Option<Watch>,
-    /// How the watcher checks a path, and for how long (tests replace these).
-    probe: ProbeFn,
-    watch_limit: Duration,
-    /// Counts installed trees. Node ids belong to one tree, so work started
-    /// on one tree (a delete, a menu command) carries its id and is not
-    /// applied to a newer tree.
-    tree_id: u64,
-    /// Tests only: hold each delete this long before it starts.
-    delete_delay: Duration,
+    /// The scanned tree, and scans, deletes and menu commands on it.
+    session: Session,
     /// Modifier keys at the end of the previous frame (see `keyboard`).
     prev_mods: egui::Modifiers,
     /// Last result of a delete or menu command, shown in the status bar.
@@ -127,8 +69,6 @@ pub struct DiskTreeApp {
     tree_gen: u32,
     name_edge: Pos2,
     elevated: bool,
-    running: Option<Running>,
-    tree: Option<Tree>,
     error: Option<String>,
 
     expanded: HashSet<u32>,
@@ -150,7 +90,6 @@ pub struct DiskTreeApp {
 
     largest: Vec<u32>,
     types: Vec<ExtStat>,
-    kinds: Vec<Kind>,
     kinds_present: [bool; 13],
     side: SideTab,
     /// Map height as a share of the space under the toolbar, and the side
@@ -164,7 +103,13 @@ pub struct DiskTreeApp {
 
 impl DiskTreeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<String>) -> Self {
+        Self::with_disk(cc, initial, Disk::default())
+    }
+
+    /// As [`DiskTreeApp::new`], reaching the disk through `disk`.
+    pub fn with_disk(cc: &eframe::CreationContext<'_>, initial: Option<String>, disk: Disk) -> Self {
         style(&cc.egui_ctx);
+        let wake_ctx = cc.egui_ctx.clone();
         let target = initial
             .clone()
             .map(|p| normalise(&p))
@@ -175,12 +120,7 @@ impl DiskTreeApp {
             hwnd: None,
             menu_req: None,
             delete_ask: None,
-            deleting: None,
-            watch: None,
-            probe: Arc::new(probe_path),
-            watch_limit: Duration::from_secs(30),
-            tree_id: 0,
-            delete_delay: Duration::ZERO,
+            session: Session::new(disk, move || wake_ctx.request_repaint()),
             prev_mods: egui::Modifiers::NONE,
             notice: None,
             tree_page: 20,
@@ -193,8 +133,6 @@ impl DiskTreeApp {
             tree_gen: 0,
             name_edge: Pos2::ZERO,
             elevated: win::is_elevated(),
-            running: None,
-            tree: None,
             error: None,
             expanded: HashSet::new(),
             rows: Vec::new(),
@@ -211,7 +149,6 @@ impl DiskTreeApp {
             picked: None,
             largest: Vec::new(),
             types: Vec::new(),
-            kinds: Vec::new(),
             kinds_present: [false; 13],
             side: SideTab::Largest,
             map_frac: 0.48,
@@ -221,7 +158,7 @@ impl DiskTreeApp {
         };
         app.refresh_drives(&cc.egui_ctx);
         if initial.is_some() {
-            app.start_scan(&cc.egui_ctx);
+            app.start_scan();
         }
         app
     }
@@ -235,79 +172,19 @@ impl DiskTreeApp {
 
     /// Path of the selected item (for UI tests).
     pub fn selected_path(&self) -> Option<String> {
-        let t = self.tree.as_ref()?;
+        let t = self.session.tree()?;
         (self.selected != NONE).then(|| t.path(self.selected))
     }
 
     /// True once a scan finished and nothing is running.
     pub fn is_idle_with_tree(&self) -> bool {
-        self.tree.is_some() && self.running.is_none() && self.deleting.is_none()
+        self.session.tree().is_some() && !self.session.is_busy()
     }
 
     /// The item waiting in the delete dialog, if the dialog is open.
     pub fn delete_pending(&self) -> Option<(String, bool)> {
         let (n, p) = self.delete_ask?;
-        Some((self.tree.as_ref()?.path(n), p))
-    }
-
-    /// Tests only: make each delete wait before it starts.
-    #[doc(hidden)]
-    pub fn set_delete_delay(&mut self, d: Duration) {
-        self.delete_delay = d;
-    }
-
-    /// Tests only: scan `path` now and install it, bypassing every check, as
-    /// if a scan had finished at this moment.
-    #[doc(hidden)]
-    pub fn install_scan_now(&mut self, path: &str) {
-        let req = ScanRequest { path: path.to_string(), force_walk: true, skip_streams: true };
-        let tree = scan(&req, &Progress::default()).expect("scan");
-        self.install(tree);
-    }
-
-    /// Tests only: for the selected item, whether its Windows menu would be
-    /// guarded (no Delete / Cut / Rename), or None if no menu opens for it.
-    #[doc(hidden)]
-    pub fn menu_guarded(&self) -> Option<bool> {
-        let t = self.tree.as_ref()?;
-        let nd = t.node(self.selected);
-        if nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
-            return None;
-        }
-        Some(self.delete_blocked(self.selected).is_some())
-    }
-
-    /// Tests only: replace how the post-command watcher checks paths.
-    #[doc(hidden)]
-    pub fn set_probe(&mut self, probe: impl Fn(&str) -> Probe + Send + Sync + 'static, limit: Duration) {
-        self.probe = Arc::new(probe);
-        self.watch_limit = limit;
-    }
-
-    /// Tests only: act as if Windows command `verb` just ran on the selection.
-    #[doc(hidden)]
-    pub fn after_windows_command(&mut self, ctx: &egui::Context, verb: &str) {
-        if let Some(t) = &self.tree {
-            let path = t.path(self.selected);
-            self.start_watch(ctx, self.selected, path, verb.to_string());
-        }
-    }
-
-    pub fn is_watching(&self) -> bool {
-        self.watch.is_some()
-    }
-
-    /// How many scan results have been installed (for UI tests).
-    pub fn scans_installed(&self) -> u64 {
-        self.tree_id
-    }
-
-    pub fn is_scanning(&self) -> bool {
-        self.running.is_some()
-    }
-
-    pub fn is_deleting(&self) -> bool {
-        self.deleting.is_some()
+        Some((self.session.tree()?.path(n), p))
     }
 
     /// The status-bar notice, if any.
@@ -315,9 +192,9 @@ impl DiskTreeApp {
         self.notice.as_ref().map(|n| n.0.clone())
     }
 
-    /// Total size on disk of the scanned root (for UI tests).
-    pub fn root_files(&self) -> u64 {
-        self.tree.as_ref().map(|t| t.node(t.root).t_files).unwrap_or(0)
+    /// The scanned tree and the work running on it.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     pub fn pane_fractions(&self) -> (f32, f32) {
@@ -376,15 +253,15 @@ impl DiskTreeApp {
             return;
         }
         let k = |m: M, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
-        if k(M::NONE, Key::F5) && self.running.is_none() {
-            self.start_scan(ctx);
+        if k(M::NONE, Key::F5) && self.session.scanning().is_none() {
+            self.start_scan();
             return;
         }
         if k(M::COMMAND, Key::L) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("target_path")));
             return;
         }
-        if self.tree.is_none() || self.running.is_some() {
+        if self.session.tree().is_none() || self.session.scanning().is_some() {
             return;
         }
         if self.rows_dirty {
@@ -415,7 +292,7 @@ impl DiskTreeApp {
                 return;
             }
             if copy {
-                let path = self.tree.as_ref().unwrap().path(self.selected);
+                let path = self.session.tree().unwrap().path(self.selected);
                 self.notice = Some((format!("Copied: {path}"), false));
                 ctx.copy_text(path);
                 return;
@@ -444,7 +321,7 @@ impl DiskTreeApp {
         }
         let n = self.selected;
         if n != NONE {
-            let t = self.tree.as_ref().unwrap();
+            let t = self.session.tree().unwrap();
             let nd = t.node(n);
             let has_kids = nd.is_dir() && !t.children(n).is_empty();
             let (root, parent, synth) = (t.root, nd.parent, nd.has(flags::SYNTHETIC));
@@ -477,7 +354,7 @@ impl DiskTreeApp {
                 self.picked = None;
             }
             if k(M::COMMAND, Key::E) && !synth {
-                let path = self.tree.as_ref().unwrap().path(n);
+                let path = self.session.tree().unwrap().path(n);
                 win::show_in_explorer(&path);
             }
             if k(M::SHIFT, Key::Delete) {
@@ -490,7 +367,7 @@ impl DiskTreeApp {
             }
         }
         if k(M::NONE, Key::Backspace) || k(M::ALT, Key::ArrowUp) {
-            let t = self.tree.as_ref().unwrap();
+            let t = self.session.tree().unwrap();
             if self.focus != t.root && t.node(self.focus).parent != NONE {
                 self.focus = t.node(self.focus).parent;
                 self.picked = None;
@@ -511,32 +388,13 @@ impl DiskTreeApp {
         self.set_focus_if_outside(n);
     }
 
-    /// Why `n` cannot be deleted, if it cannot.
-    fn delete_blocked(&self, n: u32) -> Option<&'static str> {
-        let t = self.tree.as_ref()?;
-        let nd = t.node(n);
-        if self.running.is_some() || self.deleting.is_some() {
-            Some("wait for the current scan or delete to finish")
-        } else if n == t.root {
-            Some("it is the scanned drive or folder itself")
-        } else if nd.has(flags::SYNTHETIC) {
-            Some("it is not a real file or folder")
-        } else if nd.has(flags::DELETED) {
-            Some("it is already deleted")
-        } else if self.kinds.get(n as usize) == Some(&Kind::System) {
-            Some("Windows needs it (system file)")
-        } else {
-            None
-        }
-    }
-
     fn ask_delete(&mut self, n: u32, permanent: bool) {
         if n == NONE {
             return;
         }
-        match self.delete_blocked(n) {
+        match self.session.delete_blocked(n) {
             Some(why) => {
-                let name = self.tree.as_ref().map(|t| t.name(n).to_string()).unwrap_or_default();
+                let name = self.session.tree().map(|t| t.name(n).to_string()).unwrap_or_default();
                 self.notice = Some((format!("Can't delete {name}: {why}."), true));
             }
             None => self.delete_ask = Some((n, permanent)),
@@ -545,7 +403,7 @@ impl DiskTreeApp {
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some((n, perm_key)) = self.delete_ask else { return };
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         let path = t.path(n);
         let nd = t.node(n);
         let remote = win::is_remote(&path);
@@ -603,77 +461,36 @@ impl DiskTreeApp {
         }
         if confirm {
             self.delete_ask = None;
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            let p2 = path.clone();
-            let ctx2 = ctx.clone();
-            let delay = self.delete_delay;
-            let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
-                std::thread::sleep(delay);
-                let _ = tx.send(win::delete_path(&p2, permanent));
-                ctx2.request_repaint();
-            });
-            self.deleting = Some(Deleting { tree_id: self.tree_id, node: n, path, permanent, rx });
-        }
-    }
-
-    fn poll_delete(&mut self, ctx: &egui::Context) {
-        let Some(d) = &self.deleting else { return };
-        match d.rx.try_recv() {
-            Ok(r) => {
-                let d = self.deleting.take().unwrap();
-                if d.tree_id != self.tree_id {
-                    // A newer scan replaced the tree: its node ids mean
-                    // something else, so only report.
-                    let bad = r.is_err();
-                    self.notice = Some((
-                        match r {
-                            Ok(true) => format!("Deleted {}. The view is from a newer scan: press F5 to update it.", d.path),
-                            Ok(false) => "Delete cancelled.".into(),
-                            Err(e) => format!("{e}. Press F5 to see what is left."),
-                        },
-                        bad,
-                    ));
-                    return;
-                }
-                match r {
-                    Ok(true) => {
-                        let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
-                        let promoted = self.forget(d.node);
-                        let how = if d.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
-                        let mut msg = format!("{how}: {} ({size})", d.path);
-                        if promoted > 0 {
-                            msg.push_str(". Other hard links still use some of this data, so that space was not freed");
-                        } else if !d.permanent {
-                            msg.push_str(". The space is freed when the Recycle Bin is emptied");
-                        }
-                        self.notice = Some((msg, false));
-                    }
-                    Ok(false) => self.notice = Some(("Delete cancelled.".into(), false)),
-                    Err(e) => {
-                        // Only a confirmed "not found" means it is gone; access
-                        // denied or a dropped network link do not.
-                        if probe_path(&d.path) == Probe::Missing {
-                            self.forget(d.node);
-                        }
-                        self.notice = Some((format!("{e}. Part of it may be deleted: rescan to see what is left."), true));
-                    }
-                }
+            if let Err(why) = self.session.delete(n, permanent) {
+                self.notice = Some((format!("Can't delete {path}: {why}."), true));
             }
-            Err(_) => ctx.request_repaint_after(Duration::from_millis(150)),
         }
     }
 
-    /// Take a deleted item out of the tree and every view of it. Returns how
-    /// many hard links elsewhere took over its bytes.
-    fn forget(&mut self, n: u32) -> u32 {
-        let Some(t) = &mut self.tree else { return 0 };
-        let parent = t.node(n).parent;
-        let Some(r) = t.remove_item(n) else { return 0 };
-        let gone = |t: &Tree, x: u32| x != NONE && t.node(x).has(flags::DELETED);
-        if gone(t, self.selected) {
-            self.selected = parent;
+    /// Apply finished scans, deletes and menu-command checks.
+    fn poll_session(&mut self, ctx: &egui::Context) {
+        for e in self.session.poll() {
+            match e {
+                Event::Scanned => self.on_scanned(),
+                Event::ScanFailed(e) => self.error = Some(e),
+                Event::Removed => self.on_removed(),
+                Event::Notice(msg, bad) => self.notice = Some((msg, bad)),
+            }
         }
-        while gone(t, self.focus) {
+        if self.session.is_busy() || self.session.is_watching() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    /// Items left the tree: move the selection and the map off them, and
+    /// refresh every view of the totals.
+    fn on_removed(&mut self) {
+        let Some(t) = self.session.tree() else { return };
+        let gone = |x: u32| x != NONE && t.node(x).has(flags::DELETED);
+        while gone(self.selected) {
+            self.selected = t.node(self.selected).parent;
+        }
+        while gone(self.focus) {
             self.focus = t.node(self.focus).parent;
         }
         self.largest = t.largest_files(1000, self.weight == Weight::Alloc);
@@ -681,12 +498,11 @@ impl DiskTreeApp {
         self.picked = None;
         self.tiles_key.0 = NONE;
         self.rows_dirty = true;
-        r.promoted
     }
 
     /// Open the Windows right-click menu for `n` at the pointer.
     fn shell_menu(&mut self, ctx: &egui::Context, n: u32) {
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         let nd = t.node(n);
         let Some(hwnd) = self.hwnd else { return };
         if nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
@@ -702,7 +518,7 @@ impl DiskTreeApp {
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
         // The same rules as Delete in the app: no deleting, cutting or
         // renaming of what disktree would refuse to delete.
-        let blocked = self.delete_blocked(n);
+        let blocked = self.session.delete_blocked(n);
         match crate::shellmenu::show(hwnd, &path, &extra, extended, blocked.is_some()) {
             Ok(crate::shellmenu::Pick::Refused { verb }) => {
                 let why = blocked.unwrap_or("it is protected");
@@ -713,107 +529,29 @@ impl DiskTreeApp {
                 self.picked = None;
             }
             Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
-            Ok(crate::shellmenu::Pick::Shell { verb }) => self.start_watch(ctx, n, path, verb),
+            Ok(crate::shellmenu::Pick::Shell { verb }) => self.session.watch_after_command(n, &verb),
             Ok(_) => {}
             Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
         }
     }
 
-    /// Watch `path` (node `n`) on a worker thread after Windows command
-    /// `verb` ran on it.
-    fn start_watch(&mut self, ctx: &egui::Context, n: u32, path: String, verb: String) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let (probe, limit, p2, ctx2) = (self.probe.clone(), self.watch_limit, path.clone(), ctx.clone());
-        let _ = std::thread::Builder::new().name("watch".into()).spawn(move || {
-            let start = Instant::now();
-            loop {
-                // Errors are retried: a share can drop for a moment. At the
-                // time limit, report what is seen then instead of guessing.
-                let now = probe(&p2);
-                if now == Probe::Missing || start.elapsed() >= limit {
-                    let _ = tx.send(now);
-                    ctx2.request_repaint();
-                    return;
-                }
-                std::thread::sleep((limit / 4).clamp(Duration::from_millis(10), Duration::from_millis(300)));
-            }
-        });
-        self.watch = Some(Watch { tree_id: self.tree_id, node: n, path, verb, rx });
-    }
-
-    fn poll_watch(&mut self, ctx: &egui::Context) {
-        let Some(w) = &self.watch else { return };
-        let Ok(found) = w.rx.try_recv() else {
-            ctx.request_repaint_after(Duration::from_millis(300));
-            return;
-        };
-        let w = self.watch.take().unwrap();
-        if w.tree_id != self.tree_id {
-            return; // a newer scan replaced the tree
-        }
-        match found {
-            Probe::Missing if w.verb == "delete" => {
-                self.forget(w.node);
-                self.notice = Some((format!("Removed from disk: {}", w.path), false));
-            }
-            Probe::Missing => {
-                // Renamed or moved, not deleted: the data still exists, so
-                // the totals stay until a rescan shows where it went.
-                self.notice = Some((format!("{} is no longer at that path (renamed or moved?). Press F5 to rescan.", w.path), false));
-            }
-            Probe::Failed(e) => {
-                self.notice = Some((format!("Couldn't check {} after the Windows command: {e}. Press F5 to rescan.", w.path), true));
-            }
-            Probe::Present => {}
-        }
-    }
-
     /// Every scan starts here (button, Enter, F5, drive picker, start screen).
-    fn start_scan(&mut self, ctx: &egui::Context) {
-        if self.running.is_some() {
-            return;
-        }
-        if self.deleting.is_some() {
-            self.notice = Some(("Wait for the delete to finish before scanning again.".into(), true));
-            return;
-        }
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = crossbeam_channel::bounded(1);
+    fn start_scan(&mut self) {
         let req = ScanRequest { path: self.target.clone(), force_walk: self.force_walk, skip_streams: self.quick_walk };
-        let p2 = progress.clone();
-        let ctx2 = ctx.clone();
-        std::thread::Builder::new()
-            .name("scan".into())
-            .spawn(move || {
-                let r = scan(&req, &p2);
-                let _ = tx.send(r);
-                ctx2.request_repaint();
-            })
-            .expect("spawn scan thread");
-        self.error = None;
-        self.notice = None;
-        self.running = Some(Running { progress, rx, started: Instant::now(), path: self.target.clone() });
-    }
-
-    fn poll_scan(&mut self, ctx: &egui::Context) {
-        let Some(r) = &self.running else { return };
-        match r.rx.try_recv() {
-            Ok(Ok(tree)) => {
-                self.running = None;
-                self.install(tree);
+        match self.session.scan(req) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = None;
             }
-            Ok(Err(e)) => {
-                self.running = None;
-                self.error = Some(e);
-            }
-            Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            Err(why) => self.notice = Some((why.into(), true)),
         }
     }
 
-    fn install(&mut self, tree: Tree) {
-        self.kinds = node_kinds(&tree);
+    /// A new tree replaced the old one: start every view afresh.
+    fn on_scanned(&mut self) {
+        let Some(tree) = self.session.tree() else { return };
         self.kinds_present = [false; 13];
-        for (i, k) in self.kinds.iter().enumerate() {
+        for (i, k) in self.session.kinds().iter().enumerate() {
             if !tree.nodes[i].is_dir() {
                 self.kinds_present[*k as usize] = true;
             }
@@ -827,17 +565,14 @@ impl DiskTreeApp {
         self.focus = tree.root;
         self.tiles.clear();
         self.tiles_key = (NONE, [0; 4], false);
-        self.tree = Some(tree);
-        self.tree_id += 1;
         // Anything aimed at the old tree's nodes is void now.
         self.delete_ask = None;
         self.menu_req = None;
-        self.watch = None;
         self.apply_sort();
     }
 
     fn apply_sort(&mut self) {
-        let Some(t) = &mut self.tree else { return };
+        let Some(t) = self.session.tree_mut() else { return };
         let (col, desc) = (self.sort, self.sort_desc);
         t.sort_children_by(|t, a, b| {
             let (na, nb) = (t.node(a), t.node(b));
@@ -855,7 +590,7 @@ impl DiskTreeApp {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         let mut stack = vec![(t.root, 0u16)];
         while let Some((n, d)) = stack.pop() {
             self.rows.push((n, d));
@@ -870,7 +605,7 @@ impl DiskTreeApp {
 
     /// Select a node, expanding its ancestors so it shows in the tree.
     fn select(&mut self, n: u32) {
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         for a in t.ancestry(n) {
             if a != n {
                 self.expanded.insert(a);
@@ -883,7 +618,7 @@ impl DiskTreeApp {
     }
 
     fn set_focus(&mut self, n: u32) {
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         let d = if t.node(n).is_dir() { n } else { t.node(n).parent };
         if d != NONE {
             self.focus = d;
@@ -900,7 +635,7 @@ impl DiskTreeApp {
             ui.add_space(-8.0);
             ui.label(RichText::new("tree").font(FontId::new(17.0, icons::semibold())).color(ACCENT));
             ui.add_space(6.0);
-            let busy = self.running.is_some() || self.deleting.is_some();
+            let busy = self.session.is_busy();
             let mut chosen: Option<String> = None;
             let mut refresh = false;
             ui.add_enabled_ui(!busy, |ui| {
@@ -933,7 +668,7 @@ impl DiskTreeApp {
             }
             if let Some(root) = chosen {
                 self.target = root;
-                self.start_scan(ui.ctx());
+                self.start_scan();
             }
             let te = ui.add_sized(
                 [260.0, 26.0],
@@ -944,9 +679,8 @@ impl DiskTreeApp {
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if busy {
                 if ui.add(egui::Button::new(icon_text(icons::STOP, "Stop")).min_size(Vec2::new(84.0, 26.0))).clicked()
-                    && let Some(r) = &self.running
                 {
-                    r.progress.cancel.store(true, Ordering::Relaxed);
+                    self.session.stop_scan();
                 }
             } else {
                 let scan_btn = egui::Button::new(
@@ -956,7 +690,7 @@ impl DiskTreeApp {
                 .min_size(Vec2::new(84.0, 26.0));
                 if ui.add(scan_btn).on_hover_text("Scan (F5)").clicked() || enter {
                     self.target = normalise(&self.target);
-                    self.start_scan(ui.ctx());
+                    self.start_scan();
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -994,7 +728,7 @@ impl DiskTreeApp {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(r) = &self.running {
+            if let Some(r) = self.session.scanning() {
                 ui.spinner();
                 let done = r.progress.files.load(Ordering::Relaxed);
                 let total = r.progress.total.load(Ordering::Relaxed);
@@ -1012,9 +746,9 @@ impl DiskTreeApp {
                 ));
                 return;
             }
-            if let Some(d) = &self.deleting {
+            if let Some(path) = self.session.deleting() {
                 ui.spinner();
-                ui.label(format!("Deleting {} ...", d.path));
+                ui.label(format!("Deleting {path} ..."));
                 return;
             }
             if let Some(e) = &self.error {
@@ -1026,7 +760,7 @@ impl DiskTreeApp {
                 ui.colored_label(c, msg);
                 ui.separator();
             }
-            let Some(t) = &self.tree else {
+            let Some(t) = self.session.tree() else {
                 ui.label("Pick a drive to scan. Scanning only reads; nothing is deleted unless you ask and confirm.");
                 return;
             };
@@ -1130,13 +864,13 @@ impl DiskTreeApp {
         });
         if let Some(root) = chosen {
             self.target = root;
-            self.start_scan(ui.ctx());
+            self.start_scan();
         }
     }
 
     /// Progress card shown in place of the results during a first scan.
     fn scan_card(&mut self, ui: &mut egui::Ui) {
-        let Some(r) = &self.running else { return };
+        let Some(r) = self.session.scanning() else { return };
         let done = r.progress.files.load(Ordering::Relaxed);
         let total = r.progress.total.load(Ordering::Relaxed);
         let secs = r.started.elapsed().as_secs_f32();
@@ -1191,14 +925,14 @@ impl DiskTreeApp {
                 });
             });
         });
-        if stop && let Some(r) = &self.running {
-            r.progress.cancel.store(true, Ordering::Relaxed);
+        if stop {
+            self.session.stop_scan();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 
     fn node_menu(&mut self, ui: &mut egui::Ui, n: u32) {
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         let path = t.path(n);
         let is_dir = t.node(n).is_dir();
         let synthetic = t.node(n).has(flags::SYNTHETIC);
@@ -1215,11 +949,11 @@ impl DiskTreeApp {
             ui.close();
         }
         ui.separator();
-        if ui.add_enabled(self.delete_blocked(n).is_none(), egui::Button::new("Delete (Recycle Bin)...")).clicked() {
+        if ui.add_enabled(self.session.delete_blocked(n).is_none(), egui::Button::new("Delete (Recycle Bin)...")).clicked() {
             self.ask_delete(n, false);
             ui.close();
         }
-        if ui.add_enabled(self.delete_blocked(n).is_none(), egui::Button::new("Delete permanently...")).clicked() {
+        if ui.add_enabled(self.session.delete_blocked(n).is_none(), egui::Button::new("Delete permanently...")).clicked() {
             self.ask_delete(n, true);
             ui.close();
         }
@@ -1229,7 +963,7 @@ impl DiskTreeApp {
         if self.rows_dirty {
             self.rebuild_rows();
         }
-        if self.tree.is_none() {
+        if self.session.tree().is_none() {
             return;
         }
         let scroll_row = if self.scroll_to_selected {
@@ -1294,11 +1028,11 @@ impl DiskTreeApp {
                 *out = Some(col);
             }
         };
-        let tree = self.tree.as_ref().unwrap();
+        let tree = self.session.tree().unwrap();
         let rows = &self.rows;
         let selected = self.selected;
         let expanded = &self.expanded;
-        let kinds = &self.kinds;
+        let kinds = self.session.kinds();
         tb.header(22.0, |mut h| {
             h.col(|ui| {
                 drawn_w[0] = ui.max_rect().width();
@@ -1483,7 +1217,7 @@ impl DiskTreeApp {
     /// Keep the treemap showing the selection: move focus up when the
     /// selected node is outside the current focus.
     fn set_focus_if_outside(&mut self, n: u32) {
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         if !t.ancestry(n).contains(&self.focus) {
             self.set_focus(n);
         }
@@ -1491,7 +1225,7 @@ impl DiskTreeApp {
 
 
     fn treemap(&mut self, ui: &mut egui::Ui) {
-        let Some(t) = &self.tree else {
+        let Some(t) = self.session.tree() else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("No scan yet").weak()));
             return;
         };
@@ -1621,7 +1355,7 @@ impl DiskTreeApp {
                     if q.width() <= 0.0 || q.height() <= 0.0 {
                         continue;
                     }
-                    mesh.add_colored_rect(q, self.kinds[tile.node as usize].fill());
+                    mesh.add_colored_rect(q, self.session.kinds()[tile.node as usize].fill());
                     if q.width() > 56.0 && q.height() > 16.0 {
                         labels.push(Label { rect: q.shrink(1.0), name: t.name(tile.node).to_string(), detail: weight_text(nd), color: token::FILE_TEXT, dim: token::FILE_TEXT.gamma_multiply(0.8), center: false });
                     }
@@ -1718,7 +1452,7 @@ impl DiskTreeApp {
                 }
             }
             if resp.double_clicked() {
-                let t = self.tree.as_ref().unwrap();
+                let t = self.session.tree().unwrap();
                 match h.kind {
                     TileKind::File => self.set_focus(t.node(h.node).parent),
                     _ => self.focus = h.node,
@@ -1741,7 +1475,7 @@ impl DiskTreeApp {
         }
 
         // Details of the selection (path, size, folder context) under the map.
-        let t = self.tree.as_ref().unwrap();
+        let t = self.session.tree().unwrap();
         let detail = match self.picked {
             Some(p) if p.node == self.selected => tile_description(t, &p, self.weight).replace('\n', " · "),
             _ if self.selected != NONE => {
@@ -1763,7 +1497,7 @@ impl DiskTreeApp {
             ui.selectable_value(&mut self.side, SideTab::Types, "By file type");
         });
         ui.separator();
-        let Some(t) = &self.tree else { return };
+        let Some(t) = self.session.tree() else { return };
         match self.side {
             SideTab::Largest => {
                 let mut pick = None;
@@ -1790,7 +1524,7 @@ impl DiskTreeApp {
                             row.set_selected(n == self.selected);
                             row.col(|ui| right(ui, &bytes(t.node(n).t_alloc)));
                             row.col(|ui| {
-                                let c = self.kinds[n as usize].color();
+                                let c = self.session.kinds()[n as usize].color();
                                 ui.painter().rect_filled(
                                     Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
                                     CornerRadius::same(2),
@@ -2128,10 +1862,8 @@ impl eframe::App for DiskTreeApp {
                 self.hwnd = Some(w.hwnd.get());
             }
         }
-        self.poll_scan(&ctx);
+        self.poll_session(&ctx);
         self.poll_drives();
-        self.poll_delete(&ctx);
-        self.poll_watch(&ctx);
         self.keyboard(&ctx);
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -2144,9 +1876,9 @@ impl eframe::App for DiskTreeApp {
             self.status(ui);
             ui.add_space(2.0);
         });
-        if self.tree.is_none() {
+        if self.session.tree().is_none() {
             egui::CentralPanel::default().show(ui, |ui| {
-                if self.running.is_some() {
+                if self.session.scanning().is_some() {
                     self.scan_card(ui);
                 } else {
                     self.welcome(ui);

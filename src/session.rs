@@ -1,0 +1,347 @@
+//! Everything the window does to the disk, apart from drawing it: scanning,
+//! deleting, and watching an item after a command from the Windows menu.
+//!
+//! The session owns the scanned [`Tree`]. Work runs on worker threads and
+//! its results come back through [`Session::poll`], which applies them to
+//! the tree. Two rules live here so the window never has to think about
+//! them:
+//!
+//! * One thing at a time: no scan starts while a delete runs, and nothing is
+//!   deleted while a scan or another delete runs.
+//! * A result never touches a tree it was not started on. Node ids belong to
+//!   one tree; a watcher whose answer arrives after a rescan is dropped.
+
+use crate::format::bytes;
+use crate::kind::{Kind, node_kinds};
+use crate::model::{Tree, flags};
+use crate::scan::{Progress, ScanRequest, scan};
+use crossbeam_channel::{Receiver, bounded};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// What a check of a path on disk found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Present,
+    /// Windows says it does not exist (file or path not found).
+    Missing,
+    /// Could not tell: access denied, network down, ...
+    Failed(String),
+}
+
+/// Look at `path` without following links.
+pub fn probe_path(path: &str) -> Probe {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Probe::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
+        Err(e) => Probe::Failed(e.to_string()),
+    }
+}
+
+/// Deletes a path, permanently (`true`) or to the Recycle Bin. `Ok(false)`:
+/// the user cancelled in a Windows dialog.
+pub type DeleteFn = Arc<dyn Fn(&str, bool) -> Result<bool, String> + Send + Sync>;
+
+/// How the session reaches the disk. [`Disk::default`] is the real disk.
+#[derive(Clone)]
+pub struct Disk {
+    pub delete: DeleteFn,
+    /// Look at a path (see [`probe_path`]).
+    pub probe: Arc<dyn Fn(&str) -> Probe + Send + Sync>,
+    /// How long to watch an item after a Windows menu command.
+    pub watch_limit: Duration,
+}
+
+impl Default for Disk {
+    fn default() -> Self {
+        Disk {
+            delete: Arc::new(crate::win::delete_path),
+            probe: Arc::new(probe_path),
+            watch_limit: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What [`Session::poll`] applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A scan finished and its tree replaced the old one: node ids held from
+    /// before mean nothing now.
+    Scanned,
+    ScanFailed(String),
+    /// Items were taken out of the tree (they now carry [`flags::DELETED`]).
+    Removed,
+    /// A message for the user; `true` when something went wrong.
+    Notice(String, bool),
+}
+
+/// A scan in progress.
+pub struct ScanJob {
+    pub progress: Arc<Progress>,
+    pub started: Instant,
+    pub path: String,
+    rx: Receiver<Result<Tree, String>>,
+}
+
+struct DeleteJob {
+    node: u32,
+    path: String,
+    permanent: bool,
+    rx: Receiver<Result<bool, String>>,
+}
+
+struct WatchJob {
+    generation: u64,
+    node: u32,
+    path: String,
+    verb: String,
+    rx: Receiver<Probe>,
+}
+
+pub struct Session {
+    tree: Option<Tree>,
+    kinds: Vec<Kind>,
+    generation: u64,
+    scanning: Option<ScanJob>,
+    deleting: Option<DeleteJob>,
+    watching: Option<WatchJob>,
+    disk: Disk,
+    /// Called from a worker when its result is ready (the window repaints).
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Session {
+    pub fn new(disk: Disk, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Session {
+            tree: None,
+            kinds: Vec::new(),
+            generation: 0,
+            scanning: None,
+            deleting: None,
+            watching: None,
+            disk,
+            wake: Arc::new(wake),
+        }
+    }
+
+    pub fn tree(&self) -> Option<&Tree> {
+        self.tree.as_ref()
+    }
+
+    /// For reordering children (sorting). Removing items goes through
+    /// [`Session::delete`], so the session can keep its rules.
+    pub fn tree_mut(&mut self) -> Option<&mut Tree> {
+        self.tree.as_mut()
+    }
+
+    /// Kind of every node of the current tree.
+    pub fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    /// How many scans have replaced the tree so far.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn scanning(&self) -> Option<&ScanJob> {
+        self.scanning.as_ref()
+    }
+
+    /// Path of the item being deleted.
+    pub fn deleting(&self) -> Option<&str> {
+        self.deleting.as_ref().map(|d| d.path.as_str())
+    }
+
+    pub fn is_watching(&self) -> bool {
+        self.watching.is_some()
+    }
+
+    /// A scan or a delete is running (the watcher does not count: it only
+    /// looks).
+    pub fn is_busy(&self) -> bool {
+        self.scanning.is_some() || self.deleting.is_some()
+    }
+
+    /// Start scanning. A scan already running is left alone. Refused, with
+    /// the reason, while a delete runs.
+    pub fn scan(&mut self, req: ScanRequest) -> Result<(), &'static str> {
+        if self.scanning.is_some() {
+            return Ok(());
+        }
+        if self.deleting.is_some() {
+            return Err("Wait for the delete to finish before scanning again.");
+        }
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = bounded(1);
+        let (p2, wake) = (progress.clone(), self.wake.clone());
+        let path = req.path.clone();
+        std::thread::Builder::new()
+            .name("scan".into())
+            .spawn(move || {
+                let _ = tx.send(scan(&req, &p2));
+                wake();
+            })
+            .expect("spawn scan thread");
+        self.scanning = Some(ScanJob { progress, started: Instant::now(), path, rx });
+        Ok(())
+    }
+
+    pub fn stop_scan(&self) {
+        if let Some(s) = &self.scanning {
+            s.progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Why `n` cannot be deleted (or deleted, cut or renamed from the
+    /// Windows menu), if it cannot.
+    pub fn delete_blocked(&self, n: u32) -> Option<&'static str> {
+        let t = self.tree.as_ref()?;
+        let nd = t.node(n);
+        if self.is_busy() {
+            Some("wait for the current scan or delete to finish")
+        } else if n == t.root {
+            Some("it is the scanned drive or folder itself")
+        } else if nd.has(flags::SYNTHETIC) {
+            Some("it is not a real file or folder")
+        } else if nd.has(flags::DELETED) {
+            Some("it is already deleted")
+        } else if self.kinds.get(n as usize) == Some(&Kind::System) {
+            Some("Windows needs it (system file)")
+        } else {
+            None
+        }
+    }
+
+    /// Delete `n` on a worker; [`Session::poll`] reports the outcome.
+    pub fn delete(&mut self, n: u32, permanent: bool) -> Result<(), &'static str> {
+        if let Some(why) = self.delete_blocked(n) {
+            return Err(why);
+        }
+        let path = self.tree.as_ref().ok_or("nothing is scanned")?.path(n);
+        let (tx, rx) = bounded(1);
+        let (del, p2, wake) = (self.disk.delete.clone(), path.clone(), self.wake.clone());
+        let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
+            let _ = tx.send(del(&p2, permanent));
+            wake();
+        });
+        self.deleting = Some(DeleteJob { node: n, path, permanent, rx });
+        Ok(())
+    }
+
+    /// After Windows menu command `verb` ran on `n`: watch whether the item
+    /// leaves its path, and take it out of the tree if it was deleted.
+    pub fn watch_after_command(&mut self, n: u32, verb: &str) {
+        let Some(t) = &self.tree else { return };
+        let path = t.path(n);
+        let (tx, rx) = bounded(1);
+        let (probe, limit, p2, wake) = (self.disk.probe.clone(), self.disk.watch_limit, path.clone(), self.wake.clone());
+        let _ = std::thread::Builder::new().name("watch".into()).spawn(move || {
+            let start = Instant::now();
+            loop {
+                // Errors are retried: a share can drop for a moment. At the
+                // time limit, report what is seen then instead of guessing.
+                let now = probe(&p2);
+                if now == Probe::Missing || start.elapsed() >= limit {
+                    let _ = tx.send(now);
+                    wake();
+                    return;
+                }
+                std::thread::sleep((limit / 4).clamp(Duration::from_millis(10), Duration::from_millis(300)));
+            }
+        });
+        self.watching = Some(WatchJob { generation: self.generation, node: n, path, verb: verb.to_string(), rx });
+    }
+
+    /// Apply finished work. Call once per frame.
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.scanning
+            && let Ok(r) = s.rx.try_recv()
+        {
+            self.scanning = None;
+            match r {
+                Ok(tree) => {
+                    self.kinds = node_kinds(&tree);
+                    self.tree = Some(tree);
+                    self.generation += 1;
+                    // Anything aimed at the old tree's nodes is void now.
+                    self.watching = None;
+                    out.push(Event::Scanned);
+                }
+                Err(e) => out.push(Event::ScanFailed(e)),
+            }
+        }
+        if let Some(d) = &self.deleting
+            && let Ok(r) = d.rx.try_recv()
+        {
+            let d = self.deleting.take().unwrap();
+            // No scan can run during a delete, so `d.node` is still this
+            // tree's.
+            self.delete_done(d, r, &mut out);
+        }
+        if let Some(w) = &self.watching
+            && let Ok(found) = w.rx.try_recv()
+        {
+            let w = self.watching.take().unwrap();
+            if w.generation == self.generation {
+                self.watch_done(w, found, &mut out);
+            }
+        }
+        out
+    }
+
+    fn delete_done(&mut self, d: DeleteJob, r: Result<bool, String>, out: &mut Vec<Event>) {
+        match r {
+            Ok(true) => {
+                let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
+                let promoted = self.remove(d.node, out);
+                let how = if d.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
+                let mut msg = format!("{how}: {} ({size})", d.path);
+                if promoted > 0 {
+                    msg.push_str(". Other hard links still use some of this data, so that space was not freed");
+                } else if !d.permanent {
+                    msg.push_str(". The space is freed when the Recycle Bin is emptied");
+                }
+                out.push(Event::Notice(msg, false));
+            }
+            Ok(false) => out.push(Event::Notice("Delete cancelled.".into(), false)),
+            Err(e) => {
+                // Only a confirmed "not found" means it is gone; access
+                // denied or a dropped network link do not.
+                if (self.disk.probe)(&d.path) == Probe::Missing {
+                    self.remove(d.node, out);
+                }
+                out.push(Event::Notice(format!("{e}. Part of it may be deleted: rescan to see what is left."), true));
+            }
+        }
+    }
+
+    fn watch_done(&mut self, w: WatchJob, found: Probe, out: &mut Vec<Event>) {
+        match found {
+            Probe::Missing if w.verb == "delete" => {
+                self.remove(w.node, out);
+                out.push(Event::Notice(format!("Removed from disk: {}", w.path), false));
+            }
+            Probe::Missing => {
+                // Renamed or moved, not deleted: the data still exists, so
+                // the totals stay until a rescan shows where it went.
+                out.push(Event::Notice(format!("{} is no longer at that path (renamed or moved?). Press F5 to rescan.", w.path), false));
+            }
+            Probe::Failed(e) => {
+                out.push(Event::Notice(format!("Couldn't check {} after the Windows command: {e}. Press F5 to rescan.", w.path), true));
+            }
+            Probe::Present => {}
+        }
+    }
+
+    /// Take `n` out of the tree. Returns how many hard links elsewhere took
+    /// over its bytes.
+    fn remove(&mut self, n: u32, out: &mut Vec<Event>) -> u32 {
+        let Some(t) = &mut self.tree else { return 0 };
+        let Some(r) = t.remove_item(n) else { return 0 };
+        out.push(Event::Removed);
+        r.promoted
+    }
+}

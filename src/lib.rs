@@ -12,9 +12,11 @@
 //! right-click menu, [`shellmenu`]).
 
 pub mod format;
+pub mod kind;
 pub mod mft;
 pub mod model;
 pub mod scan;
+pub mod session;
 pub mod shellmenu;
 pub mod treemap;
 pub mod ui;

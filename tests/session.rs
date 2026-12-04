@@ -1,0 +1,196 @@
+//! The session's rules, without a window: one job at a time, which items
+//! can be deleted, and what happens after a Windows menu command.
+
+use disktree::model::flags;
+use disktree::scan::ScanRequest;
+use disktree::session::{Disk, Event, Probe, Session, probe_path};
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn fixture() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("big")).unwrap();
+    fs::write(d.path().join("big").join("one.bin"), vec![1u8; 300_000]).unwrap();
+    fs::create_dir(d.path().join("small")).unwrap();
+    fs::write(d.path().join("small").join("s.txt"), vec![3u8; 50_000]).unwrap();
+    d
+}
+
+fn req(path: &str) -> ScanRequest {
+    ScanRequest { path: path.to_string(), force_walk: true, skip_streams: true }
+}
+
+/// Poll until `done` says so; returns every event seen.
+fn until(s: &mut Session, mut done: impl FnMut(&Session, &[Event]) -> bool) -> Vec<Event> {
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(s.poll());
+        if done(s, &seen) {
+            return seen;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out; events so far: {seen:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn scanned(root: &str, disk: Disk) -> Session {
+    let mut s = Session::new(disk, || {});
+    s.scan(req(root)).unwrap();
+    until(&mut s, |_, e| e.contains(&Event::Scanned));
+    s
+}
+
+fn node(s: &Session, name: &str) -> u32 {
+    let t = s.tree().unwrap();
+    (0..t.nodes.len() as u32).find(|&i| t.name(i) == name && !t.node(i).has(flags::DELETED)).unwrap()
+}
+
+fn files(s: &Session) -> u64 {
+    let t = s.tree().unwrap();
+    t.node(t.root).t_files
+}
+
+fn notices(events: &[Event]) -> Vec<String> {
+    events.iter().filter_map(|e| if let Event::Notice(m, _) = e { Some(m.clone()) } else { None }).collect()
+}
+
+/// A real delete that waits first, so a test can act while it runs.
+fn slow_disk() -> Disk {
+    Disk {
+        delete: Arc::new(|p, perm| {
+            std::thread::sleep(Duration::from_millis(600));
+            disktree::win::delete_path(p, perm)
+        }),
+        ..Disk::default()
+    }
+}
+
+#[test]
+fn delete_removes_the_item_from_disk_and_tree() {
+    let d = fixture();
+    let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+    let before = files(&s);
+    s.delete(node(&s, "small"), true).unwrap();
+    let ev = until(&mut s, |s, _| !s.is_busy());
+    assert!(ev.contains(&Event::Removed), "{ev:?}");
+    assert!(!d.path().join("small").exists());
+    assert_eq!(files(&s), before - 1);
+    assert!(notices(&ev)[0].starts_with("Deleted:"), "{ev:?}");
+}
+
+#[test]
+fn no_scan_starts_while_a_delete_runs() {
+    let d = fixture();
+    let mut s = scanned(d.path().to_str().unwrap(), slow_disk());
+    s.delete(node(&s, "small"), true).unwrap();
+    let generation = s.generation();
+    assert!(s.scan(req(d.path().to_str().unwrap())).is_err(), "a scan during a delete would give its nodes new meanings");
+    assert!(s.scanning().is_none());
+    until(&mut s, |s, _| !s.is_busy());
+    assert_eq!(s.generation(), generation);
+    s.scan(req(d.path().to_str().unwrap())).unwrap();
+    until(&mut s, |_, e| e.contains(&Event::Scanned));
+    assert_eq!(s.generation(), generation + 1, "scans work again afterwards");
+}
+
+#[test]
+fn what_can_be_deleted() {
+    let d = fixture();
+    let mut s = scanned(d.path().to_str().unwrap(), slow_disk());
+    let root = s.tree().unwrap().root;
+    assert!(s.delete_blocked(root).is_some(), "the scanned folder itself");
+    assert_eq!(s.delete_blocked(node(&s, "big")), None, "an ordinary folder");
+    s.delete(node(&s, "small"), true).unwrap();
+    assert!(s.delete_blocked(node(&s, "big")).is_some(), "anything while a delete runs");
+    assert!(s.delete(node(&s, "big"), true).is_err());
+    until(&mut s, |s, _| !s.is_busy());
+    assert!(d.path().join("big").exists());
+}
+
+mod after_a_windows_command {
+    use super::*;
+
+    fn setup(probe: impl Fn(&str) -> Probe + Send + Sync + 'static) -> (tempfile::TempDir, Session) {
+        let d = fixture();
+        let disk = Disk { probe: Arc::new(probe), watch_limit: Duration::from_millis(300), ..Disk::default() };
+        let s = scanned(d.path().to_str().unwrap(), disk);
+        (d, s)
+    }
+
+    fn run(s: &mut Session, verb: &str) -> Vec<Event> {
+        s.watch_after_command(node(s, "small"), verb);
+        until(s, |s, _| !s.is_watching())
+    }
+
+    #[test]
+    fn deleted_and_not_found_leaves_the_tree() {
+        let (_d, mut s) = setup(|_| Probe::Missing);
+        let before = files(&s);
+        let ev = run(&mut s, "delete");
+        assert!(ev.contains(&Event::Removed));
+        assert_eq!(files(&s), before - 1);
+    }
+
+    #[test]
+    fn access_denied_or_network_down_keeps_the_item() {
+        let (_d, mut s) = setup(|_| Probe::Failed("Access is denied. (os error 5)".into()));
+        let before = files(&s);
+        let ev = run(&mut s, "delete");
+        assert_eq!(files(&s), before, "an error is not proof of deletion");
+        assert!(notices(&ev)[0].contains("Couldn't check"));
+    }
+
+    #[test]
+    fn a_share_that_drops_for_a_moment_then_answers_keeps_the_item() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let (_d, mut s) = setup(move |_| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                Probe::Failed("The network name cannot be found. (os error 67)".into())
+            } else {
+                Probe::Present
+            }
+        });
+        let before = files(&s);
+        let ev = run(&mut s, "properties");
+        assert_eq!(files(&s), before);
+        assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn renamed_or_moved_is_not_counted_as_deleted() {
+        let (_d, mut s) = setup(|_| Probe::Missing);
+        let before = files(&s);
+        let ev = run(&mut s, "rename");
+        assert_eq!(files(&s), before, "the data still exists somewhere");
+        assert!(notices(&ev)[0].contains("F5"));
+    }
+
+    #[test]
+    fn an_answer_after_a_rescan_is_dropped() {
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("x.bin"), vec![1u8; 10]).unwrap();
+        let (_d, mut s) = setup(|_| {
+            std::thread::sleep(Duration::from_millis(200));
+            Probe::Missing
+        });
+        s.watch_after_command(node(&s, "small"), "delete");
+        s.scan(req(other.path().to_str().unwrap())).unwrap();
+        until(&mut s, |_, e| e.contains(&Event::Scanned));
+        let files_now = files(&s);
+        std::thread::sleep(Duration::from_millis(400));
+        let ev = until(&mut s, |s, _| !s.is_watching());
+        assert!(!ev.contains(&Event::Removed), "{ev:?}");
+        assert_eq!(files(&s), files_now);
+    }
+
+    #[test]
+    fn probe_of_real_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().to_str().unwrap();
+        assert_eq!(probe_path(p), Probe::Present);
+        assert_eq!(probe_path(&format!("{p}\\nope")), Probe::Missing);
+        assert_eq!(probe_path(&format!("{p}\\nope\\deeper")), Probe::Missing, "path not found too");
+    }
+}
