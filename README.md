@@ -105,6 +105,10 @@ cargo test --release
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
+## Icon
+
+`assets/disktree.ico` (16–256 px) and `assets/icon_256.png` are drawn by `assets/make_icon.py` (Python + Pillow); rerun it after changing the design. `build.rs` puts the icon and version details into the exe with `rc.exe` from the Windows SDK; without the SDK the build still works, with a warning and no file icon. The window and taskbar icon is the PNG, set in `src/main.rs`.
+
 ## Layout
 
 ```
