@@ -268,6 +268,41 @@ fn extension_records_merge_into_their_base() {
 }
 
 #[test]
+fn extension_of_record_zero_is_not_a_base_record() {
+    // An extension record of $MFT: base reference = record 0, sequence 1.
+    // Masking before the zero test used to make this look like a base record,
+    // so a fragmented MFT's later run list was never found.
+    let raw = 0x0001_0000_0000_0000u64;
+    let ext = parsed(record(
+        mft::REC_IN_USE,
+        1,
+        raw,
+        &[non_resident(mft::ATTR_DATA, "", 0, 64, &[0x11, 0x20, 0x40], 0, 0, None)],
+    ));
+    assert!(!ext.is_base, "a nonzero raw base reference is an extension");
+    assert_eq!(ext.base, 0, "the masked record number is 0 ($MFT)");
+    let segs = mft::mft_extension_segments(&ext);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].0, 64);
+    assert_eq!(segs[0].1, vec![Run { lcn: Some(0x40), clusters: 0x20 }]);
+
+    // A real base record (raw reference 0) and an extension of another
+    // record contribute nothing.
+    let base = parsed(record(mft::REC_IN_USE, 1, 0, &[non_resident(mft::ATTR_DATA, "", 0, 0, &[0x11, 0x20, 0x40], 0x20 * 4096, 1000, None)]));
+    assert!(base.is_base);
+    assert!(mft::mft_extension_segments(&base).is_empty());
+    let other = parsed(record(mft::REC_IN_USE, 1, 0x0003_0000_0000_0029, &[non_resident(mft::ATTR_DATA, "", 0, 64, &[0x11, 0x20, 0x40], 0, 0, None)]));
+    assert!(!other.is_base);
+    assert_eq!(other.base, 41);
+    assert!(mft::mft_extension_segments(&other).is_empty());
+
+    // Merged, the extension lands on record 0, not on a file of its own.
+    let mut table: Vec<FileRec> = Vec::new();
+    mft::merge(&mut table, 300, ext);
+    assert!(table.get(300).is_none_or(|f| !f.in_use));
+}
+
+#[test]
 fn tree_from_records_links_parents_and_counts_links_once() {
     let mut table: Vec<FileRec> = Vec::new();
     let dir = mft::REC_IN_USE | mft::REC_DIRECTORY;

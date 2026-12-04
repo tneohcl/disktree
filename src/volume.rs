@@ -143,9 +143,7 @@ fn mft_extents(h: &Handle, g: &NtfsGeometry) -> Result<Vec<Run>, String> {
                     continue;
                 }
                 if let Some(px) = mft::parse_record(&rb, true) {
-                    if !px.is_base && px.base == 0 {
-                        segments.extend(px.data_runs.into_iter().filter(|s| s.0 != 0));
-                    }
+                    segments.extend(mft::mft_extension_segments(&px));
                 }
             }
         }

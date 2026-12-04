@@ -160,11 +160,15 @@ pub fn parse_record(rec: &[u8], want_runs: bool) -> Option<Parsed> {
     let seq = u16_at(rec, 16)?;
     let attr_off = u16_at(rec, 20)? as usize;
     let used = (u32_at(rec, 24)? as usize).min(rec.len());
-    let base_ref = u64_at(rec, 32)? & 0x0000_FFFF_FFFF_FFFF;
+    // The base reference is record number (48 bits) + sequence (16 bits).
+    // Only an all-zero reference marks a base record: an extension of $MFT
+    // itself points at record 0 with a nonzero sequence, so the zero test
+    // must use the raw value and only the record number is masked out.
+    let base_raw = u64_at(rec, 32)?;
 
     let mut p = Parsed {
-        base: base_ref,
-        is_base: base_ref == 0,
+        base: base_raw & 0x0000_FFFF_FFFF_FFFF,
+        is_base: base_raw == 0,
         is_dir: rflags & REC_DIRECTORY != 0,
         seq,
         ..Default::default()
@@ -263,6 +267,15 @@ pub struct FileRec {
 
 /// Merge a parsed record (base or extension) into the table indexed by
 /// record number.
+/// Run-list segments that an extension record of `$MFT` (record 0) adds to
+/// the MFT's own data stream; empty for any other record.
+pub fn mft_extension_segments(p: &Parsed) -> Vec<(u64, Vec<Run>)> {
+    if p.is_base || p.base != 0 {
+        return Vec::new();
+    }
+    p.data_runs.iter().filter(|s| s.0 != 0).cloned().collect()
+}
+
 pub fn merge(table: &mut Vec<FileRec>, recno: u64, p: Parsed) {
     let idx = if p.is_base { recno } else { p.base } as usize;
     if idx >= table.len() {
