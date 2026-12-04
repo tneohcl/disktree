@@ -305,7 +305,7 @@ pub fn layout(tree: &Tree, root: u32, rect: Rect, opts: LayoutOpts) -> Vec<Tile>
                 .copied()
                 .filter(|&c| weight_of(tree, c, opts.weight) > 0 && !tree.node(c).has(flags::LINK_DUP)),
         );
-        kids.sort_by(|&a, &b| weight_of(tree, b, opts.weight).cmp(&weight_of(tree, a, opts.weight)));
+        kids.sort_by_key(|&c| std::cmp::Reverse(weight_of(tree, c, opts.weight)));
         let own = own_weight(tree, node, opts.weight);
         if kids.is_empty() && own == 0 {
             continue;

@@ -80,7 +80,7 @@ fn alternate_stream_is_counted_once_with_a_hard_link() {
     let f = dir.join("small.txt");
     fs::write(&f, b"0123456789").unwrap(); // 10-byte main stream
     // A 1 MiB alternate stream of incompressible-looking bytes (non-resident).
-    let ads: Vec<u8> = (0..MIB as usize).map(|i| (i * 2654435761usize >> 13) as u8).collect();
+    let ads: Vec<u8> = (0..MIB as usize).map(|i| ((i * 2654435761usize) >> 13) as u8).collect();
     fs::write(format!("{}:extra", f.display()), &ads).expect("could not write an alternate data stream");
     fs::hard_link(&f, dir.join("small-link.txt")).expect("could not make a hard link");
 
@@ -112,7 +112,7 @@ fn folder_alternate_stream_is_counted() {
     let Some(d) = ntfs_scratch() else { return };
     let dir = d.path().join("tagged");
     fs::create_dir(&dir).unwrap();
-    let ads: Vec<u8> = (0..(256 * 1024usize)).map(|i| (i * 40503 >> 7) as u8).collect();
+    let ads: Vec<u8> = (0..(256 * 1024usize)).map(|i| ((i * 40503) >> 7) as u8).collect();
     fs::write(format!("{}:note", dir.display()), &ads).expect("could not write a folder stream");
     let t = scan_walk(d.path().to_str().unwrap(), &Progress::default()).unwrap();
     let n = t.node(node_by_name(&t, "tagged"));

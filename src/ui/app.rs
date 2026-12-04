@@ -269,10 +269,11 @@ impl DiskTreeApp {
                 self.target = normalise(&self.target);
                 self.start_scan(ui.ctx());
             }
-            if busy && ui.button("Stop").clicked() {
-                if let Some(r) = &self.running {
-                    r.progress.cancel.store(true, Ordering::Relaxed);
-                }
+            if busy
+                && ui.button("Stop").clicked()
+                && let Some(r) = &self.running
+            {
+                r.progress.cancel.store(true, Ordering::Relaxed);
             }
             ui.checkbox(&mut self.force_walk, "Walk folders").on_hover_text(
                 "Enumerate folders instead of reading the master file table.\nSlower, but needs no admin rights.",
@@ -1109,12 +1110,12 @@ impl eframe::App for DiskTreeApp {
         self.poll_scan(&ctx);
 
         // Keyboard: Ctrl+C copies the selected path.
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C)) && ctx.memory(|m| m.focused().is_none()) {
-            if let Some(t) = &self.tree {
-                if self.selected != NONE {
-                    ctx.copy_text(t.path(self.selected));
-                }
-            }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C))
+            && ctx.memory(|m| m.focused().is_none())
+            && let Some(t) = &self.tree
+            && self.selected != NONE
+        {
+            ctx.copy_text(t.path(self.selected));
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {

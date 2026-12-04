@@ -235,7 +235,7 @@ impl Tree {
             files.select_nth_unstable_by(n, |a, b| key(b).cmp(&key(a)));
             files.truncate(n);
         }
-        files.sort_by(|a, b| key(b).cmp(&key(a)));
+        files.sort_by_key(|f| std::cmp::Reverse(key(f)));
         files
     }
 

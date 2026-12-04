@@ -205,7 +205,7 @@ pub fn parse_record(rec: &[u8], want_runs: bool) -> Option<Parsed> {
                     let ns = val[65];
                     if let Some(raw) = val.get(66..66 + nlen * 2) {
                         let units: Vec<u16> =
-                            raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                         p.names.push(FileName {
                             parent: pref & 0x0000_FFFF_FFFF_FFFF,
                             parent_seq: (pref >> 48) as u16,

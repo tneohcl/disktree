@@ -62,7 +62,7 @@ pub fn parse_dir_info(buf: &[u8], out: &mut Vec<RawEntry>) {
         let name_bytes = rd32(60) as usize;
         if 104 + name_bytes <= r.len() {
             let units: Vec<u16> =
-                r[104..104 + name_bytes].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                r[104..104 + name_bytes].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             let name = String::from_utf16_lossy(&units);
             if name != "." && name != ".." {
                 out.push(RawEntry {
@@ -111,8 +111,10 @@ pub fn parse_stream_info(buf: &[u8]) -> StreamAlloc {
         let name_bytes = rd32(4) as usize;
         let alloc = rd64(16);
         let units: Vec<u16> = r[24..(24 + name_bytes).min(r.len())]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         if String::from_utf16_lossy(&units) == "::$DATA" {
             out.main = alloc;
@@ -216,6 +218,15 @@ pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>), Stri
     Ok((out, own))
 }
 
+/// State the parallel walkers share.
+struct Shared<'p> {
+    next_id: AtomicU32,
+    listings: Mutex<Vec<Listing>>,
+    stream_errors: AtomicU64,
+    progress: &'p Progress,
+    streams: bool,
+}
+
 struct Listing {
     id: u32,
     entries: Vec<RawEntry>,
@@ -237,23 +248,21 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
 /// stale directory-entry sizes go uncounted).
 pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<Tree, String> {
     let root = if root.ends_with('\\') { root.to_string() } else { format!("{root}\\") };
-    let stream_errors = AtomicU64::new(0);
+
     // Fail early (and clearly) when the root itself is unreadable.
     list_dir(&root).map_err(|e| format!("cannot read {root}: {e}"))?;
 
-    let next_id = AtomicU32::new(1);
-    let listings: Mutex<Vec<Listing>> = Mutex::new(Vec::new());
+    let sh = Shared {
+        next_id: AtomicU32::new(1),
+        listings: Mutex::new(Vec::new()),
+        stream_errors: AtomicU64::new(0),
+        progress,
+        streams,
+    };
 
-    fn visit<'s>(
-        s: &rayon::Scope<'s>,
-        path: String,
-        id: u32,
-        next_id: &'s AtomicU32,
-        listings: &'s Mutex<Vec<Listing>>,
-        progress: &'s Progress,
-        stream_errors: &'s AtomicU64,
-        streams: bool,
-    ) {
+    fn visit<'s, 'p: 's>(s: &rayon::Scope<'s>, path: String, id: u32, sh: &'s Shared<'p>) {
+        let Shared { next_id, listings, stream_errors, progress, streams } = sh;
+        let streams = *streams;
         if progress.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -294,7 +303,7 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
                         cp.push('\\');
                     }
                     cp.push_str(&e.name);
-                    s.spawn(move |s2| visit(s2, cp, cid, next_id, listings, progress, stream_errors, streams));
+                    s.spawn(move |s2| visit(s2, cp, cid, sh));
                 }
             } else {
                 bytes += e.size;
@@ -314,16 +323,17 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
     pool.scope(|s| {
-        let (n, l, p, se) = (&next_id, &listings, progress, &stream_errors);
-        s.spawn(move |s2| visit(s2, root_path, 0, n, l, p, se, streams));
+        let sh = &sh;
+        s.spawn(move |s2| visit(s2, root_path, 0, sh));
     });
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
     progress.set_phase("building tree");
 
+    let Shared { next_id, listings, stream_errors, .. } = sh;
     let mut listings = listings.into_inner().unwrap();
-    let max_id = next_id.load(Ordering::Relaxed) as usize;
+    let max_id = next_id.into_inner() as usize;
     let mut by_id: Vec<Option<Listing>> = (0..max_id).map(|_| None).collect();
     let total: usize = listings.iter().map(|l| l.entries.len()).sum();
     for l in listings.drain(..) {
