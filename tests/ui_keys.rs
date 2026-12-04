@@ -203,3 +203,52 @@ fn cut_in_the_path_box_is_not_a_delete() {
     assert_eq!(h.state().delete_pending(), None, "the text box gets the cut");
     assert!(d.path().join("small").exists());
 }
+
+/// Start a slow permanent delete of `small` and return once it is running.
+fn slow_delete_of_small(h: &mut Harness<'static, DiskTreeApp>) {
+    h.state_mut().set_delete_delay(Duration::from_millis(1500));
+    key(h, Key::End, Modifiers::NONE);
+    key(h, Key::Delete, Modifiers::SHIFT);
+    h.get_by_label("Delete permanently").click();
+    h.run_steps(2);
+    assert!(h.state().is_deleting());
+}
+
+#[test]
+fn no_scan_starts_while_a_delete_runs() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    slow_delete_of_small(&mut h);
+    // F5, and Enter in the path box: both refused while deleting.
+    key(&mut h, Key::F5, Modifiers::NONE);
+    assert!(!h.state().is_scanning(), "F5 started a scan during a delete");
+    key(&mut h, Key::L, Modifiers::COMMAND);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert!(!h.state().is_scanning(), "Enter started a scan during a delete");
+    wait(&mut h);
+    assert!(!d.path().join("small").exists());
+    key(&mut h, Key::F5, Modifiers::NONE);
+    assert!(h.state().is_scanning(), "F5 works again afterwards");
+    wait(&mut h);
+}
+
+#[test]
+fn a_delete_finishing_after_a_new_scan_leaves_the_new_tree_alone() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let other = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        fs::write(other.path().join(format!("f{i}.bin")), vec![9u8; 1000]).unwrap();
+    }
+    let mut h = app(&root);
+    slow_delete_of_small(&mut h);
+    // A scan that slipped through (any route): the tree is replaced.
+    h.state_mut().install_scan_now(other.path().to_str().unwrap());
+    let files = h.state().root_files();
+    wait(&mut h);
+    assert!(!d.path().join("small").exists(), "the delete itself ran");
+    assert_eq!(h.state().root_files(), files, "the new tree was not touched");
+    assert_eq!(h.state().selected_path(), Some(format!("{}\\", other.path().to_str().unwrap())));
+    assert!(h.state().notice().unwrap_or_default().contains("F5"), "{:?}", h.state().notice());
+}

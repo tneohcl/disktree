@@ -45,6 +45,8 @@ struct Running {
 
 /// A delete running on a worker thread.
 struct Deleting {
+    /// The tree `node` belongs to (see `DiskTreeApp::tree_id`).
+    tree_id: u64,
     node: u32,
     path: String,
     permanent: bool,
@@ -65,7 +67,13 @@ pub struct DiskTreeApp {
     deleting: Option<Deleting>,
     /// After a Windows menu command: drop the item from the tree once it is
     /// gone from disk (node, path, since).
-    watch_gone: Option<(u32, String, Instant)>,
+    watch_gone: Option<(u32, String, Instant, u64)>,
+    /// Counts installed trees. Node ids belong to one tree, so work started
+    /// on one tree (a delete, a menu command) carries its id and is not
+    /// applied to a newer tree.
+    tree_id: u64,
+    /// Tests only: hold each delete this long before it starts.
+    delete_delay: Duration,
     /// Modifier keys at the end of the previous frame (see `keyboard`).
     prev_mods: egui::Modifiers,
     /// Last result of a delete or menu command, shown in the status bar.
@@ -136,6 +144,8 @@ impl DiskTreeApp {
             delete_ask: None,
             deleting: None,
             watch_gone: None,
+            tree_id: 0,
+            delete_delay: Duration::ZERO,
             prev_mods: egui::Modifiers::NONE,
             notice: None,
             tree_page: 20,
@@ -203,6 +213,34 @@ impl DiskTreeApp {
     pub fn delete_pending(&self) -> Option<(String, bool)> {
         let (n, p) = self.delete_ask?;
         Some((self.tree.as_ref()?.path(n), p))
+    }
+
+    /// Tests only: make each delete wait before it starts.
+    #[doc(hidden)]
+    pub fn set_delete_delay(&mut self, d: Duration) {
+        self.delete_delay = d;
+    }
+
+    /// Tests only: scan `path` now and install it, bypassing every check, as
+    /// if a scan had finished at this moment.
+    #[doc(hidden)]
+    pub fn install_scan_now(&mut self, path: &str) {
+        let req = ScanRequest { path: path.to_string(), force_walk: true, skip_streams: true };
+        let tree = scan(&req, &Progress::default()).expect("scan");
+        self.install(tree);
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.is_some()
+    }
+
+    /// The status-bar notice, if any.
+    pub fn notice(&self) -> Option<String> {
+        self.notice.as_ref().map(|n| n.0.clone())
     }
 
     /// Total size on disk of the scanned root (for UI tests).
@@ -496,11 +534,13 @@ impl DiskTreeApp {
             let (tx, rx) = crossbeam_channel::bounded(1);
             let p2 = path.clone();
             let ctx2 = ctx.clone();
+            let delay = self.delete_delay;
             let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
+                std::thread::sleep(delay);
                 let _ = tx.send(win::delete_path(&p2, permanent));
                 ctx2.request_repaint();
             });
-            self.deleting = Some(Deleting { node: n, path, permanent, rx });
+            self.deleting = Some(Deleting { tree_id: self.tree_id, node: n, path, permanent, rx });
         }
     }
 
@@ -509,6 +549,20 @@ impl DiskTreeApp {
         match d.rx.try_recv() {
             Ok(r) => {
                 let d = self.deleting.take().unwrap();
+                if d.tree_id != self.tree_id {
+                    // A newer scan replaced the tree: its node ids mean
+                    // something else, so only report.
+                    let bad = r.is_err();
+                    self.notice = Some((
+                        match r {
+                            Ok(true) => format!("Deleted {}. The view is from a newer scan: press F5 to update it.", d.path),
+                            Ok(false) => "Delete cancelled.".into(),
+                            Err(e) => format!("{e}. Press F5 to see what is left."),
+                        },
+                        bad,
+                    ));
+                    return;
+                }
                 match r {
                     Ok(true) => {
                         let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
@@ -575,7 +629,7 @@ impl DiskTreeApp {
             Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
             Ok(crate::shellmenu::Pick::Shell { .. }) => {
                 // Delete, cut, rename and the like: notice when it is gone.
-                self.watch_gone = Some((n, path, Instant::now()));
+                self.watch_gone = Some((n, path, Instant::now(), self.tree_id));
             }
             Ok(_) => {}
             Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
@@ -583,7 +637,11 @@ impl DiskTreeApp {
     }
 
     fn poll_watch(&mut self, ctx: &egui::Context) {
-        let Some((n, path, since)) = &self.watch_gone else { return };
+        let Some((n, path, since, id)) = &self.watch_gone else { return };
+        if *id != self.tree_id {
+            self.watch_gone = None;
+            return;
+        }
         let gone = std::fs::symlink_metadata(path).is_err();
         if gone {
             let (n, path) = (*n, path.clone());
@@ -597,8 +655,13 @@ impl DiskTreeApp {
         }
     }
 
+    /// Every scan starts here (button, Enter, F5, drive picker, start screen).
     fn start_scan(&mut self, ctx: &egui::Context) {
         if self.running.is_some() {
+            return;
+        }
+        if self.deleting.is_some() {
+            self.notice = Some(("Wait for the delete to finish before scanning again.".into(), true));
             return;
         }
         let progress = Arc::new(Progress::default());
@@ -652,6 +715,11 @@ impl DiskTreeApp {
         self.tiles.clear();
         self.tiles_key = (NONE, [0; 4], false);
         self.tree = Some(tree);
+        self.tree_id += 1;
+        // Anything aimed at the old tree's nodes is void now.
+        self.delete_ask = None;
+        self.menu_req = None;
+        self.watch_gone = None;
         self.apply_sort();
     }
 
