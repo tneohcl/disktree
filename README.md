@@ -12,6 +12,19 @@ Point it at a drive and see within seconds what takes up the space.
   Hover brightens a tile and outlines its folder; the selection has a cyan outline.
   Click a tile to select it, double-click to zoom in, use the breadcrumb or **Up** to zoom out.
 - **Largest files** and **By file type** lists.
+- **Search** (side pane, Ctrl+F): find files by name, path, size, date or type across the whole scan, largest first, with their count and total on disk. Click a result to show it in the tree and the map. Results follow deletes and rescans. Syntax (all terms must match, case ignored):
+
+  | Term | Finds |
+  |---|---|
+  | `*.mov`, `render`, `shot_??.exr` | name (a plain word matches anywhere in the name) |
+  | `*.mov;*.mp4` | either pattern |
+  | `\cache\` | anywhere in the full path (`/` works too) |
+  | `>1GB`, `<500MB` | size on disk (KB = 1024 bytes, like Explorer) |
+  | `after:2025-06-01`, `before:2024-01-01` | modified on or after / before that day (local time) |
+  | `type:video`, `type:aimodels` | a kind from the legend |
+  | `type:folder` | folders instead of files; a folder inside another found folder is not counted twice |
+
+- **Save as CSV:** the toolbar button saves every file and folder of the scan; the one on the Search tab saves just the results. Columns: Path, Type, Size, On disk (bytes), Files, Folders, Modified (local). UTF-8 with a byte-order mark, so Excel shows non-English names. The file is written on the window's thread: about 1 s per million rows on a local SSD.
 - **Remembers its layout:** window place and size (or maximized), the map and side-pane shares, the sort column and order, the map's Size / On disk choice and the side tab are kept in `%APPDATA%\disktree\layout.txt` (plain text; delete it to start fresh). A window saved on a monitor that is no longer there opens at the default place.
 - **Drive picker:** local and mapped network drives, each with its label, the share it points at, how full it is and the free space. You can also type a folder or a `\server\share` path.
 - **Right-click** opens the Windows Explorer menu for the item (Open with, Send to, Properties, ...), plus "show in treemap" and "copy path". For anything disktree itself would refuse to delete (the scanned root, system files, placeholders, or while a scan or delete runs), the menu has no Delete, Cut or Rename. After a Windows command, an item leaves the tree only if the command was Delete and Windows then reports it not found; after a rename or move, or if the path can't be checked (access denied, a share that dropped), the status bar asks for F5 instead.
@@ -30,10 +43,11 @@ Point it at a drive and see within seconds what takes up the space.
 | Delete / Shift+Delete | Recycle Bin / permanent, after confirming |
 | Shift+F10 | Windows menu for the selection |
 | Ctrl+C / Ctrl+E | Copy path / show in Explorer |
-
-Windows sends Shift+Delete and Ctrl+C to the app as "cut" and "copy" commands, not as keys; disktree handles both forms.
+| Ctrl+F | Search |
 | Ctrl+L | Edit the path box |
 | F5 | Scan again |
+
+Windows sends Shift+Delete and Ctrl+C to the app as "cut" and "copy" commands, not as keys; disktree handles both forms.
 
 ## Speed: two scanners
 
@@ -80,8 +94,10 @@ cargo build --release
 .\target\release\disktree.exe C:          # window, scans C: at start
 .\target\release\disktree-cli.exe C:      # console summary
 .\target\release\disktree-cli.exe D:\_DEV --walk --top 20
-.	arget
-elease\disktree-cli.exe C: --quick       # walk without stream queries
+.\target\release\disktree-cli.exe C: --quick       # walk without stream queries
+.\target\release\disktree-cli.exe H: --find "*.mov >10GB"            # search, largest first
+.\target\release\disktree-cli.exe H: --csv H.csv                       # every file and folder as CSV
+.\target\release\disktree-cli.exe H: --find "type:video" --csv v.csv   # only the matches
 ```
 
 Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binaries have no runtime dependencies.
@@ -98,14 +114,15 @@ cargo test --release
 | `tests/links.rs` | Hard links counted once (builder and real walk on a scratch folder). Junctions and directory symlinks are listed but not followed, including a junction loop. Known sizes and counts. |
 | `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Gaps and title strips, "smaller items" and folder-own-bytes blocks that add up to the parent, single-child folder chains, hit testing and the tile cap. |
 | `tests/streams.rs` | On a real NTFS scratch folder: a 10-byte file with a 1 MiB alternate stream and a hard link (counted once), a folder stream, and sparse and compressed files. Expected values come from `GetCompressedFileSizeW`. If the scratch folder is not NTFS, it prints SKIPPED instead of passing. |
-| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), Shift+Delete of a scratch folder (gone on disk and from the totals), Shift+Delete and Ctrl+C as Windows sends them, F5 and Enter refused during a delete, and the map pane keeping its height (frame after frame, at 100–200% scaling, and with the pointer moving over it). |
+| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), Shift+Delete of a scratch folder (gone on disk and from the totals), Shift+Delete and Ctrl+C as Windows sends them, F5 and Enter refused during a delete, Ctrl+F search with a click on a result and a bad query's message, and the map pane keeping its height (frame after frame, at 100–200% scaling, and with the pointer moving over it). |
+| `tests/search.rs` | Search on a hand-built tree: wildcards and case, either-or patterns, path terms, size, date and type filters together, folders counted once, error messages for bad queries, real local-midnight dates. CSV of the whole tree (byte-order mark, header, folders before their contents, quoting of commas and quotes) and of search results. |
 | `tests/session.rs` | Scanning and deleting without a window: a delete leaves disk and tree, no scan during a delete, what can be deleted, and after a Windows menu command (deleted, renamed, access denied, a share that drops for a moment, an answer that arrives after a rescan). |
 | `tests/layout.rs` | The layout file reads back the same, a missing or damaged file gives the defaults, and the window restores a layout and writes changes. |
 | `tests/theme.rs` | Light and dark follow the system theme; text, warnings and the accent meet WCAG contrast in both palettes. |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
-`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance. Its screenshots show real file names, so keep them local.
+`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance; `SEARCH="*.mov"` shows the Search tab with that query run. Its screenshots show real file names, so keep them local.
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
@@ -124,7 +141,9 @@ src/walk.rs      parallel directory enumeration
 src/scan.rs      picks the scanner, progress, "not scanned" filler
 src/session.rs   the scanned tree and the work on it: scan, delete, watch after a Windows command
 src/kind.rs      kinds of file (by extension, and Windows' own files by place)
-src/win.rs       elevation, drives, volume info, Explorer, time
+src/search.rs    search queries (wildcards, path, size, date, type)
+src/export.rs    CSV of a scan or of search results
+src/win.rs       elevation, drives, volume info, Explorer, time, Save As dialog
 src/ui/          egui window (app.rs), light and dark palettes, remembered layout, Windows fonts and icons
 src/shellmenu.rs the Windows Explorer right-click menu
 src/bin/disktree-cli.rs
@@ -132,7 +151,7 @@ src/bin/disktree-cli.rs
 
 ## Network drives
 
-Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, and one with 180k items about 3 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
+Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, one with 180k items about 3 min, and H: (6.3 million files, 460k folders, 110 TB) 72 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
 
 ## Not done
 

@@ -4,6 +4,7 @@ use super::layout::{Layout, Placement, SideTab, SortCol};
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
 use crate::scan::{ScanRequest, counted_alloc, normalise};
+use crate::search::{Found, Query};
 use crate::session::{Disk, Event, Session};
 use crate::treemap::{self, LayoutOpts, Rect as TRect, Smaller, Tile, TileKind, Weight};
 use crate::win;
@@ -17,6 +18,42 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const ROW_H: f32 = 24.0;
+
+/// The search syntax, shown under the search box: (example, meaning).
+const SEARCH_HELP: [(&str, &str); 8] = [
+    ("*.mov   render", "name (wildcards * and ?)"),
+    ("*.mov;*.mp4", "either pattern"),
+    ("\\cache\\", "anywhere in the path"),
+    (">1GB   <500MB", "size on disk"),
+    ("after:2025-06-01", "modified on or after"),
+    ("before:2024-01-01", "modified before"),
+    ("type:video", "a kind from the legend"),
+    ("type:folder", "folders instead of files"),
+];
+
+fn search_help(ui: &mut egui::Ui) {
+    ui.label(RichText::new("All terms must match. Case is ignored.").color(pal().text_dim).small());
+    ui.add_space(4.0);
+    egui::Grid::new("search_help").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+        for (example, meaning) in SEARCH_HELP {
+            ui.label(RichText::new(example).monospace().color(pal().text));
+            ui.label(RichText::new(meaning).color(pal().text_dim).small());
+            ui.end_row();
+        }
+    });
+}
+
+/// The Search tab: what was typed and what it found in the current tree.
+#[derive(Default)]
+struct Search {
+    text: String,
+    /// The query last run (rerun when the tree changes), and its outcome.
+    ran: Option<Query>,
+    found: Option<Result<Found, String>>,
+    took: Duration,
+    /// Put the cursor in the search box on the next frame (Ctrl+F).
+    focus: bool,
+}
 
 pub struct DiskTreeApp {
     /// Drives for the picker; refreshed on a worker thread because network
@@ -74,6 +111,7 @@ pub struct DiskTreeApp {
     types: Vec<ExtStat>,
     kinds_present: [bool; 13],
     side: SideTab,
+    search: Search,
     /// Map height as a share of the space under the toolbar, and the side
     /// pane's share of the width beside the tree. Kept across window resizes;
     /// a splitter drag updates them.
@@ -141,6 +179,7 @@ impl DiskTreeApp {
             types: Vec::new(),
             kinds_present: [false; 13],
             side: SideTab::Largest,
+            search: Search::default(),
             map_frac: 0.48,
             side_frac: 0.0,
             last_avail: Vec2::ZERO,
@@ -317,6 +356,11 @@ impl DiskTreeApp {
         }
         if k(M::COMMAND, Key::L) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("target_path")));
+            return;
+        }
+        if k(M::COMMAND, Key::F) {
+            self.side = SideTab::Search;
+            self.search.focus = true;
             return;
         }
         if self.session.tree().is_none() || self.session.scanning().is_some() {
@@ -556,6 +600,7 @@ impl DiskTreeApp {
         self.picked = None;
         self.tiles_key.0 = NONE;
         self.rows_dirty = true;
+        self.rerun_search();
     }
 
     /// Open the Windows right-click menu for `n` at the pointer.
@@ -626,6 +671,7 @@ impl DiskTreeApp {
         // Anything aimed at the old tree's nodes is void now.
         self.delete_ask = None;
         self.menu_req = None;
+        self.rerun_search();
         self.apply_sort();
     }
 
@@ -644,6 +690,53 @@ impl DiskTreeApp {
             if desc { o.reverse() } else { o }
         });
         self.rows_dirty = true;
+    }
+
+    /// Run what is typed in the search box.
+    fn run_search(&mut self) {
+        match Query::parse(&self.search.text) {
+            Ok(q) => {
+                self.search.ran = Some(q);
+                self.rerun_search();
+            }
+            Err(e) => {
+                self.search.ran = None;
+                self.search.found = Some(Err(e));
+            }
+        }
+    }
+
+    /// Run the last query again on the current tree (after a scan or a
+    /// delete), so the results never hold another tree's items.
+    fn rerun_search(&mut self) {
+        let (Some(q), Some(t)) = (&self.search.ran, self.session.tree()) else {
+            if self.search.ran.is_some() {
+                self.search.found = None;
+            }
+            return;
+        };
+        let start = Instant::now();
+        self.search.found = Some(Ok(q.run(t, self.session.kinds())));
+        self.search.took = start.elapsed();
+    }
+
+    /// Save the whole scan (`results` false) or the search results as CSV.
+    fn save_csv(&mut self, results: bool) {
+        let Some(t) = self.session.tree() else { return };
+        let base: String = t.path(t.root).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let base = base.trim_matches('_');
+        let base = if base.is_empty() { "scan" } else { base };
+        let suggested = if results { format!("disktree_{base}_search.csv") } else { format!("disktree_{base}.csv") };
+        let Some(file) = win::save_csv_dialog(self.hwnd, &suggested) else { return };
+        let start = Instant::now();
+        let r = std::fs::File::create(&file).and_then(|f| match (&self.search.found, results) {
+            (Some(Ok(found)), true) => crate::export::write_items(t, &found.items, f),
+            _ => crate::export::write_tree(t, f),
+        });
+        self.notice = Some(match r {
+            Ok(rows) => (format!("Saved {} rows to {} ({:.1} s)", count(rows), file.display(), start.elapsed().as_secs_f32()), false),
+            Err(e) => (format!("Could not save {}: {e}", file.display()), true),
+        });
     }
 
     fn rebuild_rows(&mut self) {
@@ -779,6 +872,14 @@ impl DiskTreeApp {
                     } else {
                         self.error = Some("Administrator restart was cancelled; still running without admin rights.".into());
                     }
+                }
+                if self.session.tree().is_some()
+                    && ui
+                        .add_enabled(!busy, egui::Button::new(icon_text(icons::SAVE, "Save as CSV")).min_size(Vec2::new(0.0, 26.0)))
+                        .on_hover_text("Save every file and folder of this scan as a CSV file (opens in Excel).")
+                        .clicked()
+                {
+                    self.save_csv(false);
                 }
             });
         });
@@ -1549,76 +1650,173 @@ impl DiskTreeApp {
         ui.expand_to_include_y(ui.max_rect().max.y);
     }
 
+    /// A list of items, largest first (Largest files, search results).
+    /// Returns the item clicked and the item right-clicked.
+    fn item_table(&self, ui: &mut egui::Ui, id: &str, items: &[u32]) -> (Option<u32>, Option<u32>) {
+        let Some(t) = self.session.tree() else { return (None, None) };
+        let mut pick = None;
+        let mut menu = None;
+        let native = self.hwnd.is_some();
+        TableBuilder::new(ui)
+            .id_salt(id)
+            .striped(true)
+            .cell_layout(egui::Layout::left_to_right(Align::Center))
+            .sense(Sense::click())
+            .column(Column::initial(80.0))
+            .column(Column::initial(180.0).at_least(80.0).clip(true).resizable(true))
+            .column(Column::remainder().clip(true))
+            .header(20.0, |mut h| {
+                h.col(|ui| {
+                    ui.strong("On disk");
+                });
+                h.col(|ui| {
+                    ui.strong("Name");
+                });
+                h.col(|ui| {
+                    ui.strong("In folder");
+                });
+            })
+            .body(|body| {
+                body.rows(ROW_H, items.len(), |mut row| {
+                    let n = items[row.index()];
+                    row.set_selected(n == self.selected);
+                    row.col(|ui| right(ui, &bytes(t.node(n).t_alloc)));
+                    row.col(|ui| {
+                        let nd = t.node(n);
+                        if nd.is_dir() {
+                            ui.label(icons::icon(icons::FOLDER, 13.0, pal().folder_icon, ""));
+                        } else {
+                            let c = self.session.kinds()[n as usize].color();
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
+                                CornerRadius::same(2),
+                                c,
+                            );
+                            ui.add_space(12.0);
+                        }
+                        ui.label(t.name(n)).on_hover_text(t.path(n));
+                    });
+                    row.col(|ui| {
+                        let p = t.node(n).parent;
+                        if p != NONE {
+                            let full = t.path(p);
+                            let root = t.path(t.root);
+                            let rel = full.strip_prefix(root.as_str()).map(|r| r.trim_start_matches('\\')).unwrap_or(&full);
+                            let shown = if rel.is_empty() { "(top level)".to_string() } else { tail_fit(ui, rel) };
+                            ui.label(RichText::new(shown).color(pal().text_dim)).on_hover_text(full.as_str());
+                        }
+                    });
+                    let r = row.response();
+                    if r.clicked() || r.secondary_clicked() {
+                        pick = Some(n);
+                    }
+                    if r.secondary_clicked() {
+                        menu = Some(n);
+                    }
+                    if !native {
+                        r.context_menu(|ui| {
+                            if ui.button("Show in Explorer").clicked() {
+                                win::show_in_explorer(&t.path(n));
+                                ui.close();
+                            }
+                            if ui.button("Copy path").clicked() {
+                                ui.ctx().copy_text(t.path(n));
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            });
+        (pick, menu)
+    }
+
+    /// Show a clicked list item in the tree and the map; open the Windows
+    /// menu for a right-clicked one.
+    fn after_item_click(&mut self, pick: Option<u32>, menu: Option<u32>) {
+        if self.hwnd.is_some() && menu.is_some() {
+            self.menu_req = menu;
+        }
+        if let Some(n) = pick {
+            self.select(n);
+            self.set_focus(n);
+        }
+    }
+
+    fn search_panel(&mut self, ui: &mut egui::Ui) {
+        let has_tree = self.session.tree().is_some();
+        let mut go = false;
+        ui.horizontal(|ui| {
+            let id = egui::Id::unique("search_box");
+            let w = (ui.available_width() - 70.0).max(80.0);
+            let te = ui.add_sized(
+                [w, 26.0],
+                egui::TextEdit::singleline(&mut self.search.text).id(id).hint_text("*.mov  >1GB  type:video   Ctrl+F"),
+            );
+            if std::mem::take(&mut self.search.focus) {
+                te.request_focus();
+            }
+            go |= te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            go |= ui.add_enabled(has_tree, egui::Button::new(icon_text(icons::SEARCH, "Find")).min_size(Vec2::new(0.0, 26.0))).clicked();
+        });
+        if go && has_tree {
+            self.run_search();
+        }
+        match &self.search.found {
+            None => {
+                ui.add_space(6.0);
+                if !has_tree {
+                    ui.label("Scan a drive or folder first.");
+                    ui.add_space(6.0);
+                }
+                search_help(ui);
+            }
+            Some(Err(e)) => {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).color(pal().bad));
+                ui.add_space(6.0);
+                search_help(ui);
+            }
+            Some(Ok(found)) => {
+                let mut save = false;
+                ui.horizontal(|ui| {
+                    let what = if found.items.len() == 1 { "item" } else { "items" };
+                    ui.label(format!("{} {what} \u{b7} {} on disk", count(found.items.len() as u64), bytes(found.alloc)))
+                        .on_hover_text(format!("Size {}. Searched in {:.2} s.", bytes(found.size), self.search.took.as_secs_f32()));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        save = ui
+                            .add_enabled(!found.items.is_empty(), egui::Button::new(icon_text(icons::SAVE, "Save as CSV")))
+                            .on_hover_text("Save these results as a CSV file")
+                            .clicked();
+                    });
+                });
+                if save {
+                    self.save_csv(true);
+                    return;
+                }
+                let Some(Ok(found)) = &self.search.found else { return };
+                let (pick, menu) = self.item_table(ui, "search_results", &found.items);
+                self.after_item_click(pick, menu);
+            }
+        }
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.side, SideTab::Largest, "Largest files");
             ui.selectable_value(&mut self.side, SideTab::Types, "By file type");
+            ui.selectable_value(&mut self.side, SideTab::Search, "Search").on_hover_text("Find files by name, size, date or type (Ctrl+F)");
         });
         ui.separator();
+        if self.side == SideTab::Search {
+            self.search_panel(ui);
+            return;
+        }
         let Some(t) = self.session.tree() else { return };
         match self.side {
+            SideTab::Search => {}
             SideTab::Largest => {
-                let mut pick = None;
-                let mut menu = None;
-                let native = self.hwnd.is_some();
-                TableBuilder::new(ui)
-                    .id_salt("largest")
-                    .striped(true)
-                    .cell_layout(egui::Layout::left_to_right(Align::Center))
-                    .sense(Sense::click())
-                    .column(Column::initial(80.0))
-                    .column(Column::remainder().clip(true))
-                    .header(20.0, |mut h| {
-                        h.col(|ui| {
-                            ui.strong("On disk");
-                        });
-                        h.col(|ui| {
-                            ui.strong("File");
-                        });
-                    })
-                    .body(|body| {
-                        body.rows(ROW_H, self.largest.len(), |mut row| {
-                            let n = self.largest[row.index()];
-                            row.set_selected(n == self.selected);
-                            row.col(|ui| right(ui, &bytes(t.node(n).t_alloc)));
-                            row.col(|ui| {
-                                let c = self.session.kinds()[n as usize].color();
-                                ui.painter().rect_filled(
-                                    Rect::from_center_size(ui.cursor().min + Vec2::new(4.0, ROW_H / 2.0), Vec2::splat(8.0)),
-                                    CornerRadius::same(2),
-                                    c,
-                                );
-                                ui.add_space(12.0);
-                                ui.label(t.name(n)).on_hover_text(t.path(n));
-                            });
-                            let r = row.response();
-                            if r.clicked() || r.secondary_clicked() {
-                                pick = Some(n);
-                            }
-                            if r.secondary_clicked() {
-                                menu = Some(n);
-                            }
-                            if !native {
-                                r.context_menu(|ui| {
-                                    if ui.button("Show in Explorer").clicked() {
-                                        win::show_in_explorer(&t.path(n));
-                                        ui.close();
-                                    }
-                                    if ui.button("Copy path").clicked() {
-                                        ui.ctx().copy_text(t.path(n));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        });
-                    });
-                if native && menu.is_some() {
-                    self.menu_req = menu;
-                }
-                if let Some(n) = pick {
-                    self.select(n);
-                    self.set_focus(n);
-                }
+                let (pick, menu) = self.item_table(ui, "largest", &self.largest);
+                self.after_item_click(pick, menu);
             }
             SideTab::Types => {
                 let total = t.node(t.root).t_alloc.max(1);
@@ -1800,6 +1998,25 @@ fn draw_label(painter: &egui::Painter, l: &Label, font: &FontId) {
 }
 fn to_rect(r: TRect) -> Rect {
     Rect::from_min_size(Pos2::new(r.x as f32, r.y as f32), Vec2::new(r.w as f32, r.h as f32))
+}
+
+/// `path` as it fits the cell: whole, or "…\" and its last folders (the end
+/// of a path is what tells results apart).
+fn tail_fit(ui: &egui::Ui, path: &str) -> String {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let room = ui.available_width();
+    let fits = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x) <= room;
+    if fits(path) {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    for skip in 1..parts.len() {
+        let s = format!("\u{2026}\\{}", parts[skip..].join("\\"));
+        if fits(&s) {
+            return s;
+        }
+    }
+    format!("\u{2026}\\{}", parts.last().unwrap_or(&""))
 }
 
 fn right(ui: &mut egui::Ui, s: &str) {

@@ -304,3 +304,32 @@ fn map_pane_keeps_its_height_at_every_display_scale() {
         assert!((after - top).abs() < 0.5, "at {ppp}x the map top moved from {top} to {after}");
     }
 }
+
+#[test]
+fn ctrl_f_finds_files_and_a_result_click_selects_it() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::F, Modifiers::COMMAND);
+    h.run_steps(2);
+    h.event(egui::Event::Text("*.bin".into()));
+    h.run_steps(1);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("2 items").is_some(), "the count of matches shows");
+    h.get_all_by_label("two.bin").last().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "a clicked result is selected in the tree");
+}
+
+#[test]
+fn a_bad_query_says_why() {
+    let d = fixture();
+    let mut h = app(d.path().to_str().unwrap());
+    key(&mut h, Key::F, Modifiers::COMMAND);
+    h.run_steps(2);
+    h.event(egui::Event::Text(">1XB".into()));
+    h.run_steps(1);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert!(h.query_by_label_contains("not a size unit").is_some());
+}

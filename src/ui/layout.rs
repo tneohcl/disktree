@@ -19,6 +19,7 @@ pub enum SortCol {
 pub enum SideTab {
     Largest,
     Types,
+    Search,
 }
 
 /// The window's outer rectangle, in physical pixels (so it can be checked
@@ -108,7 +109,13 @@ impl Layout {
                 "sort" => l.sort = SORTS.iter().find(|s| s.1 == v).map(|s| s.0).unwrap_or(l.sort),
                 "sort_order" => l.sort_desc = v != "ascending",
                 "map_by" => l.weight = if v == "size" { Weight::Size } else { Weight::Alloc },
-                "side_tab" => l.side = if v == "types" { SideTab::Types } else { SideTab::Largest },
+                "side_tab" => {
+                    l.side = match v {
+                        "types" => SideTab::Types,
+                        "search" => SideTab::Search,
+                        _ => SideTab::Largest,
+                    }
+                }
                 _ => {}
             }
         }
@@ -138,7 +145,12 @@ impl Layout {
         s += &format!("sort={}\n", SORTS.iter().find(|x| x.0 == self.sort).unwrap().1);
         s += &format!("sort_order={}\n", if self.sort_desc { "descending" } else { "ascending" });
         s += &format!("map_by={}\n", if self.weight == Weight::Size { "size" } else { "on-disk" });
-        s += &format!("side_tab={}\n", if self.side == SideTab::Types { "types" } else { "largest" });
+        let side = match self.side {
+            SideTab::Largest => "largest",
+            SideTab::Types => "types",
+            SideTab::Search => "search",
+        };
+        s += &format!("side_tab={side}\n");
         s
     }
 }

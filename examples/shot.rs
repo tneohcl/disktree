@@ -4,7 +4,7 @@
 //!   cargo run --release --example shot -- <path> <out.png> [width height pixels_per_point wait_secs]
 //!
 //! A path of `-` starts with no scan (the start screen). THEME=light renders
-//! the light appearance.
+//! the light appearance. SEARCH="query" shows the Search tab with it run.
 
 use eframe::egui;
 use egui_kittest::Harness;
@@ -36,6 +36,15 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     harness.run_steps(4);
+    // SEARCH="*.mov >1GB" shows the Search tab with that query run.
+    if let Ok(q) = std::env::var("SEARCH") {
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(q));
+        harness.run_steps(1);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+    }
     let img = harness.render().expect("render");
     img.save(&out).expect("save png");
     let (m, s) = harness.state().pane_fractions();

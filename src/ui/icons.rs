@@ -23,6 +23,8 @@ pub const SHIELD: char = '\u{EA18}';
 pub const WARNING: char = '\u{E7BA}';
 pub const DELETE: char = '\u{E74D}';
 pub const REFRESH: char = '\u{E72C}';
+pub const SEARCH: char = '\u{E721}';
+pub const SAVE: char = '\u{E74E}';
 
 static HAVE_ICONS: AtomicBool = AtomicBool::new(false);
 

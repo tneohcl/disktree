@@ -278,6 +278,46 @@ pub fn filetime_local(ft: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute)
 }
 
+/// Local midnight at the start of the day `y-m-d`, as a FILETIME.
+pub fn local_midnight(y: i32, m: u32, d: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    let local = SYSTEMTIME { wYear: u16::try_from(y).ok()?, wMonth: m as u16, wDay: d as u16, ..Default::default() };
+    let mut utc = SYSTEMTIME::default();
+    let mut ft = FILETIME::default();
+    unsafe {
+        TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut ft).ok()?;
+    }
+    Some(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
+}
+
+/// Windows' Save As dialog for a CSV file. `None` when cancelled.
+pub fn save_csv_dialog(owner: Option<isize>, suggested: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        // Already initialised on the window's thread: the result is ignored.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (name, spec) = (HSTRING::from("CSV (comma separated)"), HSTRING::from("*.csv"));
+        let filters = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
+        dlg.SetFileTypes(&filters).ok()?;
+        dlg.SetDefaultExtension(&HSTRING::from("csv")).ok()?;
+        dlg.SetFileName(&HSTRING::from(suggested)).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+        dlg.Show(owner.map(|h| HWND(h as *mut _))).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        path.map(Into::into)
+    }
+}
+
 /// Delete `path` (a file, or a folder with everything in it). The caller
 /// has already asked the user. With `permanent` false it goes to the Recycle
 /// Bin, and Windows itself warns before anything would be destroyed instead
