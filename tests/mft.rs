@@ -205,6 +205,26 @@ fn sparse_and_compressed_use_real_cluster_count() {
 }
 
 #[test]
+fn badclus_volume_sized_stream_is_not_counted() {
+    // Real volumes: $BadClus:$Bad claims the whole volume (here 1 TB) without the
+    // sparse flag. Only the unnamed $DATA (empty) is real.
+    let mut table: Vec<FileRec> = Vec::new();
+    let p = parsed(record(
+        mft::REC_IN_USE,
+        8,
+        0,
+        &[
+            file_name(5, 5, NS_WIN32_DOS, "$BadClus"),
+            resident(mft::ATTR_DATA, b""),
+            non_resident(mft::ATTR_DATA, "$Bad", 0, 0, &[0x04, 0x00, 0x00, 0x00, 0x10], 1 << 40, 1 << 40, None),
+        ],
+    ));
+    assert_eq!(p.extra_alloc, 1 << 40, "parser reports what the record says");
+    mft::merge(&mut table, mft::BADCLUS_RECORD, p);
+    assert_eq!(table[8].alloc, 0, "but it is not counted as used space");
+}
+
+#[test]
 fn free_records_are_skipped() {
     let mut r = record(0, 1, 0, &[file_name(5, 5, NS_WIN32, "deleted.bin")]);
     assert!(apply_fixup(&mut r));

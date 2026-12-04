@@ -2,7 +2,7 @@
 # Read-only: it only scans. Run it elevated so the MFT reader is used:
 #   Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File D:\_DEV\disktree\verify.ps1'
 # Output: target\verify.log (and the console).
-param([string[]]$Drives = @('C:', 'D:', 'E:'))
+param([string[]]$Drives = @('C:', 'D:', 'E:'), [switch]$NoPause)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -19,4 +19,4 @@ foreach ($d in $Drives) {
 [IO.File]::WriteAllLines($log, $out, (New-Object Text.UTF8Encoding($false)))
 $out | Select-String -Pattern '^(=====|mode|time|on disk|windows|difference|note)' | ForEach-Object { $_.Line }
 Write-Host "`nFull log: $log"
-if ($Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' | Out-Null }
+if (-not $NoPause -and $Host.Name -eq 'ConsoleHost') { Read-Host 'Press Enter to close' | Out-Null }

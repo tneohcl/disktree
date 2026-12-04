@@ -24,6 +24,9 @@ pub const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x800;
 
 /// Record number of the root directory.
 pub const ROOT_RECORD: u64 = 5;
+/// `$BadClus`: its `$Bad` stream spans the whole volume by design (mostly
+/// holes), so its "allocated" size is not space in use.
+pub const BADCLUS_RECORD: u64 = 8;
 
 pub const NS_POSIX: u8 = 0;
 pub const NS_WIN32: u8 = 1;
@@ -281,7 +284,9 @@ pub fn merge(table: &mut Vec<FileRec>, recno: u64, p: Parsed) {
         f.size = s;
         f.alloc += a;
     }
-    f.alloc += p.extra_alloc;
+    if idx as u64 != BADCLUS_RECORD {
+        f.alloc += p.extra_alloc;
+    }
     f.sparse |= p.sparse;
     f.compressed |= p.compressed;
     f.names.extend(p.names);
