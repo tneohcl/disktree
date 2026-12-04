@@ -4,7 +4,7 @@ A fast disk space analyser for Windows, written in Rust. Scanning only reads.
 Point it at a drive and see within seconds what takes up the space.
 
 - **Start screen:** one card per drive (local, then network) with how full it is; click one to scan. While the first scan runs, a progress card shows the phase, the count so far and a Stop button.
-- **Look:** Windows' own Segoe UI font and Segoe Fluent icons (folder and file icons, chevron expanders), loaded from `C:\Windows\Fonts`; nothing is bundled. If the fonts are missing, egui's font and plain-text markers are used. Scan options (walk folders, quick walk) are in the gear menu.
+- **Look:** Windows' own Segoe UI font and Segoe Fluent icons (folder and file icons, chevron expanders), loaded from `C:\Windows\Fonts`; nothing is bundled. If the fonts are missing, egui's font and plain-text markers are used. Light or dark follows Windows' app mode (Settings > Personalisation > Colours), also while the window is open; both palettes keep text at 4.5:1 contrast or better. Scan options (walk folders, quick walk) are in the gear menu.
 - **Folder tree:** sortable by name, size, size on disk, file count and last modified, with "% of parent" bars.
 - **Treemap:** squarified, grouped by folder. Folders are neutral frames with a title strip, and gaps between groups get narrower with depth.
   Files have flat, muted colours by kind (video, images, AI models, archives, programs, ...), with a legend.
@@ -12,6 +12,7 @@ Point it at a drive and see within seconds what takes up the space.
   Hover brightens a tile and outlines its folder; the selection has a cyan outline.
   Click a tile to select it, double-click to zoom in, use the breadcrumb or **Up** to zoom out.
 - **Largest files** and **By file type** lists.
+- **Remembers its layout:** window place and size (or maximized), the map and side-pane shares, the sort column and order, the map's Size / On disk choice and the side tab are kept in `%APPDATA%\disktree\layout.txt` (plain text; delete it to start fresh). A window saved on a monitor that is no longer there opens at the default place.
 - **Drive picker:** local and mapped network drives, each with its label, the share it points at, how full it is and the free space. You can also type a folder or a `\server\share` path.
 - **Right-click** opens the Windows Explorer menu for the item (Open with, Send to, Properties, ...), plus "show in treemap" and "copy path". For anything disktree itself would refuse to delete (the scanned root, system files, placeholders, or while a scan or delete runs), the menu has no Delete, Cut or Rename. After a Windows command, an item leaves the tree only if the command was Delete and Windows then reports it not found; after a rename or move, or if the path can't be checked (access denied, a share that dropped), the status bar asks for F5 instead.
 - **Delete:** <kbd>Delete</kbd> moves the selection to the Recycle Bin and <kbd>Shift</kbd>+<kbd>Delete</kbd> deletes it permanently, each after a confirmation dialog. Network drives have no Recycle Bin, so deletes there are always permanent, and the dialog says so. The scanned root, Windows system files and "not scanned" placeholders cannot be deleted. Deleted items leave the tree and the totals at once. If the deleted name was the counted link of a hard-linked file with other names in the scan, another name takes over its bytes (the data is still on disk). No new scan starts until a delete finishes.
@@ -97,11 +98,14 @@ cargo test --release
 | `tests/links.rs` | Hard links counted once (builder and real walk on a scratch folder). Junctions and directory symlinks are listed but not followed, including a junction loop. Known sizes and counts. |
 | `tests/treemap.rs` | Squarify against the paper's example. Areas are proportional, everything stays in bounds with no overlaps, aspect ratios stay reasonable, zero values are handled. In nested layouts children stay inside their parents. Gaps and title strips, "smaller items" and folder-own-bytes blocks that add up to the parent, single-child folder chains, hit testing and the tile cap. |
 | `tests/streams.rs` | On a real NTFS scratch folder: a 10-byte file with a 1 MiB alternate stream and a hard link (counted once), a folder stream, and sparse and compressed files. Expected values come from `GetCompressedFileSizeW`. If the scratch folder is not NTFS, it prints SKIPPED instead of passing. |
-| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), Shift+Delete of a scratch folder (gone on disk and from the totals), Shift+Delete and Ctrl+C as Windows sends them, and the map pane keeping its height over 120 frames. |
+| `tests/ui_keys.rs` | The real window, off-screen: arrow keys through the tree, a click and then arrows, the delete dialog (blocked for the root, Esc cancels), Shift+Delete of a scratch folder (gone on disk and from the totals), Shift+Delete and Ctrl+C as Windows sends them, F5 and Enter refused during a delete, and the map pane keeping its height (frame after frame, at 100–200% scaling, and with the pointer moving over it). |
+| `tests/session.rs` | Scanning and deleting without a window: a delete leaves disk and tree, no scan during a delete, what can be deleted, and after a Windows menu command (deleted, renamed, access denied, a share that drops for a moment, an answer that arrives after a rescan). |
+| `tests/layout.rs` | The layout file reads back the same, a missing or damaged file gives the defaults, and the window restores a layout and writes changes. |
+| `tests/theme.rs` | Light and dark follow the system theme; text, warnings and the accent meet WCAG contrast in both palettes. |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
-`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen. Its screenshots show real file names, so keep them local.
+`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance. Its screenshots show real file names, so keep them local.
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
@@ -118,8 +122,10 @@ src/mft.rs       FILE record parsing (pure), record merge, tree build
 src/volume.rs    raw $MFT reader (Windows I/O)
 src/walk.rs      parallel directory enumeration
 src/scan.rs      picks the scanner, progress, "not scanned" filler
+src/session.rs   the scanned tree and the work on it: scan, delete, watch after a Windows command
+src/kind.rs      kinds of file (by extension, and Windows' own files by place)
 src/win.rs       elevation, drives, volume info, Explorer, time
-src/ui/          egui window (app.rs), colours, Windows fonts and icons
+src/ui/          egui window (app.rs), light and dark palettes, remembered layout, Windows fonts and icons
 src/shellmenu.rs the Windows Explorer right-click menu
 src/bin/disktree-cli.rs
 ```

@@ -3,7 +3,8 @@
 //!
 //!   cargo run --release --example shot -- <path> <out.png> [width height pixels_per_point wait_secs]
 //!
-//! A path of `-` starts with no scan (the start screen).
+//! A path of `-` starts with no scan (the start screen). THEME=light renders
+//! the light appearance.
 
 use eframe::egui;
 use egui_kittest::Harness;
@@ -24,6 +25,10 @@ fn main() {
         .with_pixels_per_point(ppp)
         .wgpu()
         .build_eframe(|cc| disktree::ui::DiskTreeApp::new(cc, (path != "-").then(|| path.clone())));
+    if std::env::var("THEME").is_ok_and(|t| t == "light") {
+        harness.ctx.set_theme(egui::ThemePreference::System);
+        harness.input_mut().system_theme = Some(egui::Theme::Light);
+    }
     // Let the background scan finish, then settle the layout.
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(wait) {

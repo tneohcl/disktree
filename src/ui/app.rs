@@ -1,5 +1,6 @@
-use super::colors::{Kind, kind_of, token};
+use super::colors::{DARK, Kind, LIGHT, Palette, kind_of, pal, use_light};
 use super::icons;
+use super::layout::{Layout, Placement, SideTab, SortCol};
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
 use crate::scan::{ScanRequest, counted_alloc, normalise};
@@ -12,29 +13,10 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-const ACCENT: Color32 = token::SELECT;
 const ROW_H: f32 = 24.0;
-/// Folder icon tint.
-const FOLDER_TINT: Color32 = Color32::from_rgb(0xE3, 0xB9, 0x5C);
-/// Errors, nearly-full drives.
-const BAD: Color32 = Color32::from_rgb(0xe0, 0x6a, 0x5a);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SortCol {
-    Name,
-    Size,
-    Alloc,
-    Files,
-    Modified,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SideTab {
-    Largest,
-    Types,
-}
 
 pub struct DiskTreeApp {
     /// Drives for the picker; refreshed on a worker thread because network
@@ -99,6 +81,14 @@ pub struct DiskTreeApp {
     side_frac: f32,
     last_avail: Vec2,
     map_top: f32,
+    /// Where the layout is remembered between runs (the real app only).
+    layout_file: Option<PathBuf>,
+    /// The layout as last written, and since when the window differs.
+    saved_layout: Layout,
+    layout_dirty_since: Option<Instant>,
+    /// Window place and size while not maximized, and whether it is.
+    normal_place: Option<Placement>,
+    maximized: bool,
 }
 
 impl DiskTreeApp {
@@ -155,12 +145,80 @@ impl DiskTreeApp {
             side_frac: 0.0,
             last_avail: Vec2::ZERO,
             map_top: 0.0,
+            layout_file: None,
+            saved_layout: Layout::default(),
+            layout_dirty_since: None,
+            normal_place: None,
+            maximized: false,
         };
         app.refresh_drives(&cc.egui_ctx);
         if initial.is_some() {
             app.start_scan();
         }
         app
+    }
+
+    /// Restore `layout`, and keep `file` up to date as the user changes the
+    /// window (the window's own place and size are applied by the caller,
+    /// before the window opens).
+    pub fn remembering(mut self, file: PathBuf, layout: Layout) -> Self {
+        self.map_frac = layout.map_share;
+        self.side_frac = layout.side_share;
+        self.sort = layout.sort;
+        self.sort_desc = layout.sort_desc;
+        self.weight = layout.weight;
+        self.side = layout.side;
+        self.normal_place = layout.placement;
+        self.maximized = layout.placement.is_some_and(|p| p.maximized);
+        self.saved_layout = layout;
+        self.layout_file = Some(file);
+        self
+    }
+
+    /// The layout as it stands now.
+    pub fn layout(&self) -> Layout {
+        Layout {
+            placement: self.normal_place.map(|p| Placement { maximized: self.maximized, ..p }),
+            map_share: self.map_frac,
+            side_share: self.side_frac,
+            sort: self.sort,
+            sort_desc: self.sort_desc,
+            weight: self.weight,
+            side: self.side,
+        }
+    }
+
+    /// Note the window's place, and write the layout a second after it
+    /// last changed (at once when the window closes).
+    fn remember_layout(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized, minimized, scale, closing) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized, v.minimized, v.native_pixels_per_point, v.close_requested())
+        });
+        let maximized = maximized.unwrap_or(self.maximized);
+        self.maximized = maximized;
+        if let (Some(o), Some(n), Some(k)) = (outer, inner, scale)
+            && !maximized
+            && !minimized.unwrap_or(false)
+        {
+            self.normal_place = Some(Placement { x: o.min.x * k, y: o.min.y * k, w: n.width() * k, h: n.height() * k, scale: k, maximized: false });
+        }
+        let Some(file) = &self.layout_file else { return };
+        let now = self.layout();
+        if now == self.saved_layout {
+            self.layout_dirty_since = None;
+            return;
+        }
+        let since = *self.layout_dirty_since.get_or_insert_with(Instant::now);
+        let dragging = ctx.input(|i| i.pointer.primary_down());
+        if closing || (!dragging && since.elapsed() >= Duration::from_secs(1)) {
+            // Losing the layout is not worth an error message.
+            let _ = now.save(file);
+            self.saved_layout = now;
+            self.layout_dirty_since = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1100));
+        }
     }
 
     /// Map height share and side-pane width share (for layout checks).
@@ -414,7 +472,7 @@ impl DiskTreeApp {
             .any(|p| lower.len() > 2 && lower[2..].starts_with(p));
         let mut confirm = false;
         let mut cancel = false;
-        let red = Color32::from_rgb(0xff, 0x7a, 0x6a);
+        let red = pal().bad;
         let modal = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.heading(if permanent { "Delete permanently?" } else { "Move to the Recycle Bin?" });
@@ -434,19 +492,19 @@ impl DiskTreeApp {
             if permanent {
                 ui.colored_label(red, "It will be deleted permanently. This cannot be undone.");
             } else {
-                ui.label(RichText::new("You can restore it from the Recycle Bin.").color(token::TEXT_DIM));
+                ui.label(RichText::new("You can restore it from the Recycle Bin.").color(pal().text_dim));
             }
             if system_area {
-                ui.colored_label(Color32::from_rgb(0xe8, 0xc0, 0x60), "This is inside a Windows or program folder. Programs may stop working.");
+                ui.colored_label(pal().warn, "This is inside a Windows or program folder. Programs may stop working.");
             }
             if nd.has(flags::LINK_DUP) || nd.has(flags::REPARSE) {
-                ui.label(RichText::new("This is a link: only the link is removed, not what it points to.").color(token::TEXT_DIM));
+                ui.label(RichText::new("This is a link: only the link is removed, not what it points to.").color(pal().text_dim));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let label = if permanent { "Delete permanently" } else { "Move to Recycle Bin" };
-                let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { token::TEXT }))
-                    .fill(if permanent { Color32::from_rgb(0xa8, 0x32, 0x2a) } else { ui.visuals().widgets.inactive.weak_bg_fill });
+                let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { pal().text }))
+                    .fill(if permanent { pal().danger_fill } else { ui.visuals().widgets.inactive.weak_bg_fill });
                 if ui.add(btn).clicked() {
                     confirm = true;
                 }
@@ -631,9 +689,9 @@ impl DiskTreeApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             // Wordmark.
-            ui.label(RichText::new("disk").font(FontId::new(17.0, icons::semibold())).color(token::TEXT));
+            ui.label(RichText::new("disk").font(FontId::new(17.0, icons::semibold())).color(pal().text));
             ui.add_space(-8.0);
-            ui.label(RichText::new("tree").font(FontId::new(17.0, icons::semibold())).color(ACCENT));
+            ui.label(RichText::new("tree").font(FontId::new(17.0, icons::semibold())).color(pal().accent));
             ui.add_space(6.0);
             let busy = self.session.is_busy();
             let mut chosen: Option<String> = None;
@@ -684,9 +742,9 @@ impl DiskTreeApp {
                 }
             } else {
                 let scan_btn = egui::Button::new(
-                    icon_text(icons::PLAY, "Scan").color(Color32::from_rgb(0x0b, 0x1f, 0x1c)),
+                    icon_text(icons::PLAY, "Scan").color(pal().on_accent),
                 )
-                .fill(ACCENT)
+                .fill(pal().accent)
                 .min_size(Vec2::new(84.0, 26.0));
                 if ui.add(scan_btn).on_hover_text("Scan (F5)").clicked() || enter {
                     self.target = normalise(&self.target);
@@ -694,7 +752,7 @@ impl DiskTreeApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(icons::icon(icons::SETTINGS, 14.0, token::TEXT_DIM, "Options"), |ui| {
+                ui.menu_button(icons::icon(icons::SETTINGS, 14.0, pal().text_dim, "Options"), |ui| {
                     ui.set_min_width(300.0);
                     ui.label(RichText::new("Scanning").font(FontId::new(13.0, icons::semibold())));
                     ui.checkbox(&mut self.force_walk, "Walk folders instead of reading the MFT").on_hover_text(
@@ -705,7 +763,7 @@ impl DiskTreeApp {
                     );
                 });
                 if self.elevated {
-                    pill(ui, icons::SHIELD, "Administrator", ACCENT)
+                    pill(ui, icons::SHIELD, "Administrator", pal().accent)
                         .on_hover_text("Running as administrator: whole NTFS drives are read from the MFT in seconds.");
                 } else if ui
                     .add(egui::Button::new(icon_text(icons::SHIELD, "Run as administrator")).min_size(Vec2::new(0.0, 26.0)))
@@ -752,11 +810,11 @@ impl DiskTreeApp {
                 return;
             }
             if let Some(e) = &self.error {
-                ui.colored_label(Color32::from_rgb(0xff, 0x80, 0x70), format!("Scan failed: {e}"));
+                ui.colored_label(pal().bad, format!("Scan failed: {e}"));
                 return;
             }
             if let Some((msg, bad)) = &self.notice {
-                let c = if *bad { Color32::from_rgb(0xff, 0x80, 0x70) } else { ACCENT };
+                let c = if *bad { pal().bad } else { pal().accent };
                 ui.colored_label(c, msg);
                 ui.separator();
             }
@@ -798,7 +856,7 @@ impl DiskTreeApp {
             }
             if let Some(n) = &t.stats.note {
                 ui.separator();
-                ui.colored_label(Color32::from_rgb(0xe8, 0xc0, 0x60), n);
+                ui.colored_label(pal().warn, n);
             }
         });
     }
@@ -815,16 +873,16 @@ impl DiskTreeApp {
                 ui.vertical(|ui| {
                     ui.set_width(w);
                     ui.add_space(36.0);
-                    ui.label(RichText::new("What do you want to scan?").font(FontId::new(24.0, icons::semibold())).color(token::TEXT));
+                    ui.label(RichText::new("What do you want to scan?").font(FontId::new(24.0, icons::semibold())).color(pal().text));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Scanning only reads. Nothing is deleted unless you ask and confirm.").color(token::TEXT_DIM),
+                        RichText::new("Scanning only reads. Nothing is deleted unless you ask and confirm.").color(pal().text_dim),
                     );
                     if let Some(e) = &self.error {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            ui.label(icons::icon(icons::WARNING, 14.0, BAD, "!"));
-                            ui.colored_label(BAD, e);
+                            ui.label(icons::icon(icons::WARNING, 14.0, pal().bad, "!"));
+                            ui.colored_label(pal().bad, e);
                         });
                     }
                     let groups = [
@@ -836,7 +894,7 @@ impl DiskTreeApp {
                             continue;
                         }
                         ui.add_space(22.0);
-                        ui.label(RichText::new(title).font(FontId::new(13.0, icons::semibold())).color(token::TEXT_DIM));
+                        ui.label(RichText::new(title).font(FontId::new(13.0, icons::semibold())).color(pal().text_dim));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
@@ -851,13 +909,13 @@ impl DiskTreeApp {
                         ui.add_space(22.0);
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new("Looking for drives...").color(token::TEXT_DIM));
+                            ui.label(RichText::new("Looking for drives...").color(pal().text_dim));
                         });
                     }
                     ui.add_space(26.0);
                     ui.label(
                         RichText::new("Or type a folder or \\\\server\\share in the path box above (Ctrl+L) and press Enter.")
-                            .color(token::TEXT_DIM),
+                            .color(pal().text_dim),
                     );
                 });
             });
@@ -882,33 +940,33 @@ impl DiskTreeApp {
         ui.painter().rect(
             rect,
             CornerRadius::same(10),
-            Color32::from_rgb(0x20, 0x25, 0x2d),
-            Stroke::new(1.0, Color32::from_rgb(0x30, 0x37, 0x41)),
+            pal().card,
+            Stroke::new(1.0, pal().card_stroke),
             StrokeKind::Inside,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(22.0)), |ui| {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                ui.add(egui::Spinner::new().size(18.0).color(pal().accent));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Scanning").font(FontId::new(18.0, icons::semibold())).color(token::TEXT));
+                ui.label(RichText::new("Scanning").font(FontId::new(18.0, icons::semibold())).color(pal().text));
             });
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(&path).color(token::TEXT)).truncate());
+            ui.add(egui::Label::new(RichText::new(&path).color(pal().text)).truncate());
             ui.add_space(12.0);
             // The bar: real progress when the MFT gives a record count,
             // otherwise a moving segment.
             let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(bar, CornerRadius::same(3), Color32::from_white_alpha(18));
+            p.rect_filled(bar, CornerRadius::same(3), pal().wash(18));
             if total > 0 {
                 let f = (done as f32 / total as f32).clamp(0.0, 1.0);
-                p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * f, bar.height())), CornerRadius::same(3), ACCENT);
+                p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * f, bar.height())), CornerRadius::same(3), pal().accent);
             } else {
                 let seg = bar.width() * 0.25;
                 let t = (secs * 0.6).fract();
                 let x0 = bar.min.x - seg + (bar.width() + seg) * t;
                 let r = Rect::from_min_max(Pos2::new(x0.max(bar.min.x), bar.min.y), Pos2::new((x0 + seg).min(bar.max.x), bar.max.y));
-                p.rect_filled(r, CornerRadius::same(3), ACCENT);
+                p.rect_filled(r, CornerRadius::same(3), pal().accent);
             }
             ui.add_space(10.0);
             let what = if total > 0 {
@@ -917,7 +975,7 @@ impl DiskTreeApp {
                 format!("{} items found", count(done))
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{phase} · {what} · {secs:.1} s")).color(token::TEXT_DIM));
+                ui.label(RichText::new(format!("{phase} · {what} · {secs:.1} s")).color(pal().text_dim));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(egui::Button::new(icon_text(icons::STOP, "Stop")).min_size(Vec2::new(84.0, 26.0))).clicked() {
                         stop = true;
@@ -1018,11 +1076,11 @@ impl DiskTreeApp {
         let (sort, desc) = (self.sort, self.sort_desc);
         let hdr = |ui: &mut egui::Ui, label: &str, col: SortCol, out: &mut Option<SortCol>| {
             let on = sort == col;
-            let text = RichText::new(label).font(FontId::new(12.5, icons::semibold())).color(if on { token::TEXT } else { token::TEXT_DIM });
+            let text = RichText::new(label).font(FontId::new(12.5, icons::semibold())).color(if on { pal().text } else { pal().text_dim });
             let mut clicked = ui.add(egui::Label::new(text).sense(Sense::click())).clicked();
             if on {
                 let ch = if desc { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP };
-                clicked |= ui.add(egui::Label::new(icons::icon(ch, 9.0, ACCENT, if desc { "v" } else { "^" })).sense(Sense::click())).clicked();
+                clicked |= ui.add(egui::Label::new(icons::icon(ch, 9.0, pal().accent, if desc { "v" } else { "^" })).sense(Sense::click())).clicked();
             }
             if clicked {
                 *out = Some(col);
@@ -1049,7 +1107,7 @@ impl DiskTreeApp {
             });
             h.col(|ui| {
                 drawn_w[3] = ui.max_rect().width();
-                ui.label(RichText::new("% of parent").font(FontId::new(12.5, icons::semibold())).color(token::TEXT_DIM));
+                ui.label(RichText::new("% of parent").font(FontId::new(12.5, icons::semibold())).color(pal().text_dim));
             });
             h.col(|ui| {
                 drawn_w[4] = ui.max_rect().width();
@@ -1073,7 +1131,7 @@ impl DiskTreeApp {
                     let (cr, cresp) = ui.allocate_exact_size(Vec2::new(16.0, ROW_H), Sense::click());
                     if has_kids {
                         let open = expanded.contains(&n);
-                        let col = if cresp.hovered() { token::TEXT } else { token::TEXT_DIM };
+                        let col = if cresp.hovered() { pal().text } else { pal().text_dim };
                         let ch = if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
                         icons::paint(ui.painter(), cr.center(), ch, 9.0, col, if open { "v" } else { ">" });
                         if cresp.clicked() {
@@ -1083,31 +1141,31 @@ impl DiskTreeApp {
                     // Folder or file icon (files tinted by kind).
                     let (ir, _) = ui.allocate_exact_size(Vec2::new(18.0, ROW_H), Sense::hover());
                     let (ch, col) = if nd.has(flags::REPARSE) {
-                        (icons::LINK, token::TEXT_DIM)
+                        (icons::LINK, pal().text_dim)
                     } else if nd.is_dir() {
-                        (icons::FOLDER, if nd.has(flags::SYNTHETIC) { token::TEXT_DIM } else { FOLDER_TINT })
+                        (icons::FOLDER, if nd.has(flags::SYNTHETIC) { pal().text_dim } else { pal().folder_icon })
                     } else {
                         (icons::PAGE, kinds[n as usize].color())
                     };
                     icons::paint(ui.painter(), ir.center(), ch, 14.0, col, "");
                     let mut name = RichText::new(tree.name(n));
                     if nd.is_dir() {
-                        name = name.color(token::TEXT);
+                        name = name.color(pal().text);
                     } else {
-                        name = name.color(Color32::from_rgb(0xC9, 0xD3, 0xDF));
+                        name = name.color(pal().text_quiet);
                     }
                     if nd.has(flags::SYNTHETIC) {
-                        name = name.italics().color(Color32::from_rgb(0xe8, 0xc0, 0x60));
+                        name = name.italics().color(pal().warn);
                     }
                     ui.label(name);
                     if nd.has(flags::REPARSE) && nd.is_dir() {
-                        tag(ui, "link, not followed", token::TEXT_DIM);
+                        tag(ui, "link, not followed", pal().text_dim);
                     }
                     if nd.has(flags::LINK_DUP) {
-                        tag(ui, "hard link, counted elsewhere", token::TEXT_DIM);
+                        tag(ui, "hard link, counted elsewhere", pal().text_dim);
                     }
                     if nd.has(flags::ERROR) {
-                        tag(ui, "partly unreadable", Color32::from_rgb(0xff, 0x90, 0x70));
+                        tag(ui, "partly unreadable", pal().bad);
                     }
                 });
                 let (sz, al) =
@@ -1134,10 +1192,10 @@ impl DiskTreeApp {
                     );
                     let painter = ui.painter_at(r);
                     if bar.width() >= 8.0 {
-                        painter.rect_filled(bar, CornerRadius::same(2), Color32::from_gray(45));
+                        painter.rect_filled(bar, CornerRadius::same(2), pal().track);
                         let mut fill = bar;
                         fill.set_width(bar.width() * (p as f32 / 100.0).clamp(0.0, 1.0));
-                        painter.rect_filled(fill, CornerRadius::same(2), ACCENT.gamma_multiply(0.75));
+                        painter.rect_filled(fill, CornerRadius::same(2), pal().accent.gamma_multiply(0.75));
                     }
                     painter.text(
                         Pos2::new(r.max.x - 2.0, r.center().y),
@@ -1234,7 +1292,7 @@ impl DiskTreeApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ui
-                .add_enabled(self.focus != t.root, egui::Button::new(icons::icon(icons::UP, 12.0, token::TEXT, "Up")))
+                .add_enabled(self.focus != t.root, egui::Button::new(icons::icon(icons::UP, 12.0, pal().text, "Up")))
                 .on_hover_text("Up one level (Backspace)")
                 .clicked()
             {
@@ -1245,10 +1303,10 @@ impl DiskTreeApp {
             let last = chain.len().saturating_sub(1);
             for (k, a) in chain.into_iter().enumerate() {
                 if k > 0 {
-                    ui.label(icons::icon(icons::CHEVRON_RIGHT, 8.0, token::TEXT_DIM, ">"));
+                    ui.label(icons::icon(icons::CHEVRON_RIGHT, 8.0, pal().text_dim, ">"));
                 }
                 let text = RichText::new(t.name(a).trim_end_matches('\\'));
-                let text = if k == last { text.font(FontId::new(13.5, icons::semibold())).color(token::TEXT) } else { text.color(token::TEXT_DIM) };
+                let text = if k == last { text.font(FontId::new(13.5, icons::semibold())).color(pal().text) } else { text.color(pal().text_dim) };
                 if ui.add(egui::Button::new(text).frame(false)).clicked() {
                     new_focus = Some(a);
                 }
@@ -1256,7 +1314,7 @@ impl DiskTreeApp {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let mut w = self.weight;
                 segmented(ui, &mut w, &[(Weight::Size, "Size"), (Weight::Alloc, "On disk")]);
-                ui.label(RichText::new("Area").color(token::TEXT_DIM));
+                ui.label(RichText::new("Area").color(pal().text_dim));
                 if w != self.weight {
                     self.weight = w;
                     self.tiles_key.0 = NONE;
@@ -1270,14 +1328,14 @@ impl DiskTreeApp {
             for k in Kind::LEGEND.iter().chain([Kind::Unscanned].iter()) {
                 if self.kinds_present[*k as usize] {
                     swatch(ui, k.color());
-                    ui.label(RichText::new(k.label()).small().color(token::TEXT_DIM));
+                    ui.label(RichText::new(k.label()).small().color(pal().text_dim));
                     ui.add_space(6.0);
                 }
             }
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(2), token::FOLDER);
+            ui.painter().rect_filled(r, CornerRadius::same(2), pal().folder);
             hatch(ui.painter(), r, 4.0);
-            ui.label(RichText::new("smaller items (zoom in)").small().color(token::TEXT_DIM));
+            ui.label(RichText::new("smaller items (zoom in)").small().color(pal().text_dim));
         });
         if let Some(f) = new_focus
             && f != NONE
@@ -1312,7 +1370,7 @@ impl DiskTreeApp {
         let sep = (ppp.round().max(1.0)) / ppp; // one logical pixel, whole physical pixels
         let weight_text = |n: &crate::model::Node| bytes(if self.weight == Weight::Alloc { n.t_alloc } else { n.t_size });
 
-        painter.rect_filled(area, CornerRadius::ZERO, token::MAP_BG);
+        painter.rect_filled(area, CornerRadius::ZERO, pal().map_bg);
         // One mesh for all fills, in layout order (folders under their contents).
         let mut mesh = egui::Mesh::default();
         mesh.reserve_vertices(self.tiles.len() * 8);
@@ -1333,20 +1391,20 @@ impl DiskTreeApp {
                     }
                     // Neutral folder surface with a well for the contents: the
                     // well is map background, so file separators read as gaps.
-                    mesh.add_colored_rect(frame, token::FOLDER);
+                    mesh.add_colored_rect(frame, pal().folder);
                     if tile.depth == 1 {
-                        outline(&mut mesh, frame, sep, token::OUTLINE.gamma_multiply(0.45));
+                        outline(&mut mesh, frame, sep, pal().outline.gamma_multiply(0.45));
                     }
                     let well = snap_rect(to_rect(tile.inner));
                     if well.width() > 0.0 && well.height() > 0.0 {
-                        mesh.add_colored_rect(well, token::MAP_BG);
+                        mesh.add_colored_rect(well, pal().map_bg);
                     }
                     if tile.header > 0.0 {
                         let strip = Rect::from_min_size(
                             frame.min + Vec2::splat(border),
                             Vec2::new(frame.width() - 2.0 * border, tile.header as f32),
                         );
-                        labels.push(Label { rect: strip, name: chain_name(t, tile), detail: weight_text(nd), color: token::TEXT, dim: token::TEXT_DIM, center: true });
+                        labels.push(Label { rect: strip, name: chain_name(t, tile), detail: weight_text(nd), color: pal().text, dim: pal().text_dim, center: true });
                     }
                 }
                 TileKind::File => {
@@ -1357,7 +1415,7 @@ impl DiskTreeApp {
                     }
                     mesh.add_colored_rect(q, self.session.kinds()[tile.node as usize].fill());
                     if q.width() > 56.0 && q.height() > 16.0 {
-                        labels.push(Label { rect: q.shrink(1.0), name: t.name(tile.node).to_string(), detail: weight_text(nd), color: token::FILE_TEXT, dim: token::FILE_TEXT.gamma_multiply(0.8), center: false });
+                        labels.push(Label { rect: q.shrink(1.0), name: t.name(tile.node).to_string(), detail: weight_text(nd), color: pal().file_text, dim: pal().file_text.gamma_multiply(0.8), center: false });
                     }
                 }
                 TileKind::Smaller(s) => {
@@ -1366,12 +1424,12 @@ impl DiskTreeApp {
                     if q.width() <= 0.0 || q.height() <= 0.0 {
                         continue;
                     }
-                    mesh.add_colored_rect(q, token::FOLDER);
+                    mesh.add_colored_rect(q, pal().folder);
                     if q.width() > 10.0 && q.height() > 10.0 {
                         hatches.push(q);
                     }
                     if q.width() > 70.0 && q.height() > 16.0 {
-                        labels.push(Label { rect: q.shrink(1.0), name: smaller_title(&s), detail: bytes(s.weight), color: token::TEXT_DIM, dim: token::TEXT_DIM, center: false });
+                        labels.push(Label { rect: q.shrink(1.0), name: smaller_title(&s), detail: bytes(s.weight), color: pal().text_dim, dim: pal().text_dim, center: false });
                     }
                 }
                 TileKind::Own(b) => {
@@ -1380,9 +1438,9 @@ impl DiskTreeApp {
                     if q.width() <= 0.0 || q.height() <= 0.0 {
                         continue;
                     }
-                    mesh.add_colored_rect(q, token::FOLDER.lerp_to_gamma(token::OUTLINE, 0.22));
+                    mesh.add_colored_rect(q, pal().folder.lerp_to_gamma(pal().outline, 0.22));
                     if q.width() > 70.0 && q.height() > 16.0 {
-                        labels.push(Label { rect: q.shrink(1.0), name: "folder index".into(), detail: bytes(b), color: token::TEXT_DIM, dim: token::TEXT_DIM, center: false });
+                        labels.push(Label { rect: q.shrink(1.0), name: "folder index".into(), detail: bytes(b), color: pal().text_dim, dim: pal().text_dim, center: false });
                     }
                 }
             }
@@ -1408,14 +1466,14 @@ impl DiskTreeApp {
                 _ => tile.node,
             };
             if let Some(ft) = self.tiles.iter().find(|x| x.node == folder && x.is_dir() && x.depth > 0) {
-                painter.rect_stroke(snap_rect(to_rect(ft.frame)), CornerRadius::ZERO, Stroke::new(1.0, token::OUTLINE), StrokeKind::Inside);
+                painter.rect_stroke(snap_rect(to_rect(ft.frame)), CornerRadius::ZERO, Stroke::new(1.0, pal().outline), StrokeKind::Inside);
             }
             let r = snap_rect(to_rect(if tile.is_dir() { tile.frame } else { tile.rect }));
             let r = if tile.is_dir() { r } else { Rect::from_min_max(r.min, r.max - Vec2::splat(sep)) };
             if !tile.is_dir() {
-                painter.rect_filled(r, CornerRadius::ZERO, Color32::from_white_alpha(20));
+                painter.rect_filled(r, CornerRadius::ZERO, pal().wash(20));
             }
-            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, token::TEXT.gamma_multiply(0.85)), StrokeKind::Inside);
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, pal().text.gamma_multiply(0.85)), StrokeKind::Inside);
         }
         // Selection: cyan with a dark inner line, so it stands out on any fill
         // and never looks like the hover outline.
@@ -1425,8 +1483,8 @@ impl DiskTreeApp {
         };
         if let Some(st) = sel_tile {
             let r = snap_rect(to_rect(if st.is_dir() { st.frame } else { st.rect }));
-            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, token::SELECT), StrokeKind::Inside);
-            painter.rect_stroke(r.shrink(2.0), CornerRadius::ZERO, Stroke::new(1.0, token::MAP_BG), StrokeKind::Inside);
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, pal().accent), StrokeKind::Inside);
+            painter.rect_stroke(r.shrink(2.0), CornerRadius::ZERO, Stroke::new(1.0, pal().map_bg), StrokeKind::Inside);
         }
 
         let hover = self.hover_tile.map(|i| self.tiles[i]);
@@ -1484,7 +1542,7 @@ impl DiskTreeApp {
             }
             _ => String::new(),
         };
-        ui.add(egui::Label::new(RichText::new(detail).small().color(token::TEXT_DIM)).truncate());
+        ui.add(egui::Label::new(RichText::new(detail).small().color(pal().text_dim)).truncate());
         // Fill the panel exactly: egui shrinks a panel to its content, so even
         // a fraction of a pixel left unused would make the map creep smaller
         // frame by frame. (allocate_space would add item spacing and grow it.)
@@ -1636,7 +1694,7 @@ fn outline(mesh: &mut egui::Mesh, r: Rect, w: f32, c: Color32) {
 /// so they never read as empty or free space.
 fn hatch(painter: &egui::Painter, r: Rect, spacing: f32) {
     let p = painter.with_clip_rect(r);
-    let stroke = Stroke::new(1.0, Color32::from_white_alpha(14));
+    let stroke = Stroke::new(1.0, pal().wash(14));
     let mut d = -r.height();
     while d < r.width() {
         p.line_segment([Pos2::new(r.min.x + d, r.max.y), Pos2::new(r.min.x + d + r.height(), r.min.y)], stroke);
@@ -1752,46 +1810,61 @@ fn right(ui: &mut egui::Ui, s: &str) {
 
 fn style(ctx: &egui::Context) {
     icons::install(ctx);
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.global_style_mut(|s| {
-        use egui::TextStyle as T;
-        s.text_styles.insert(T::Body, FontId::proportional(13.5));
-        s.text_styles.insert(T::Button, FontId::proportional(13.5));
-        s.text_styles.insert(T::Small, FontId::proportional(11.5));
-        s.text_styles.insert(T::Heading, FontId::new(20.0, icons::semibold()));
-        let v = &mut s.visuals;
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.26);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
-        v.hyperlink_color = ACCENT;
-        v.panel_fill = Color32::from_rgb(0x1a, 0x1e, 0x24);
-        v.window_fill = Color32::from_rgb(0x22, 0x27, 0x2f);
-        v.extreme_bg_color = Color32::from_rgb(0x13, 0x16, 0x1b);
-        v.faint_bg_color = Color32::from_rgb(0x1e, 0x23, 0x2a);
-        v.window_corner_radius = CornerRadius::same(8);
-        v.menu_corner_radius = CornerRadius::same(6);
-        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x34, 0x3b, 0x46));
-        v.window_shadow = egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(110) };
-        v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(100) };
-        let r = CornerRadius::same(4);
-        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-            w.corner_radius = r;
-        }
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x2c, 0x32, 0x3b));
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2a, 0x30, 0x39);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(0x2a, 0x30, 0x39);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x34, 0x3b, 0x46);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(0x34, 0x3b, 0x46);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x48, 0x52, 0x60));
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(0x3c, 0x44, 0x50);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, token::TEXT);
-        s.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        s.spacing.button_padding = Vec2::new(10.0, 4.0);
-        s.spacing.interact_size.y = 26.0;
-        s.spacing.menu_margin = egui::Margin::same(6);
-        // Labels are not text to select: a click on a row selects the item,
-        // with the normal pointer, not a text cursor.
-        s.interaction.selectable_labels = false;
-    });
+    // Follow Windows' app mode (Settings > Personalisation > Colours); dark
+    // when Windows does not say.
+    ctx.set_theme(egui::ThemePreference::System);
+    ctx.options_mut(|o| o.fallback_theme = egui::Theme::Dark);
+    for (theme, p) in [(egui::Theme::Dark, &DARK), (egui::Theme::Light, &LIGHT)] {
+        ctx.style_mut_of(theme, |s| style_with(s, p));
+    }
+    follow_theme(ctx);
+}
+
+/// Use the palette for the theme egui is showing (call each frame: Windows'
+/// app mode can change while the window is open).
+fn follow_theme(ctx: &egui::Context) {
+    use_light(ctx.theme() == egui::Theme::Light);
+}
+
+fn style_with(s: &mut egui::Style, p: &Palette) {
+    use egui::TextStyle as T;
+    s.text_styles.insert(T::Body, FontId::proportional(13.5));
+    s.text_styles.insert(T::Button, FontId::proportional(13.5));
+    s.text_styles.insert(T::Small, FontId::proportional(11.5));
+    s.text_styles.insert(T::Heading, FontId::new(20.0, icons::semibold()));
+    let v = &mut s.visuals;
+    v.override_text_color = None;
+    v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.26 } else { 0.18 });
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.hyperlink_color = p.accent;
+    v.panel_fill = p.panel;
+    v.window_fill = p.window;
+    v.extreme_bg_color = p.well;
+    v.faint_bg_color = p.faint;
+    v.window_corner_radius = CornerRadius::same(8);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_stroke = Stroke::new(1.0, p.window_stroke);
+    v.window_shadow = egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(p.shadow) };
+    v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(p.shadow - p.shadow / 10) };
+    let r = CornerRadius::same(4);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
+        w.corner_radius = r;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.separator);
+    v.widgets.inactive.weak_bg_fill = p.control;
+    v.widgets.inactive.bg_fill = p.control;
+    v.widgets.hovered.weak_bg_fill = p.control_hover;
+    v.widgets.hovered.bg_fill = p.control_hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.control_hover_stroke);
+    v.widgets.active.weak_bg_fill = p.control_active;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    s.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    s.spacing.button_padding = Vec2::new(10.0, 4.0);
+    s.spacing.interact_size.y = 26.0;
+    s.spacing.menu_margin = egui::Margin::same(6);
+    // Labels are not text to select: a click on a row selects the item,
+    // with the normal pointer, not a text cursor.
+    s.interaction.selectable_labels = false;
 }
 
 /// Icon followed by text, for buttons.
@@ -1831,18 +1904,18 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
     let sizes: Vec<Vec2> = options.iter().map(|(_, t)| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size() + pad * 2.0).collect();
     let total = Vec2::new(sizes.iter().map(|s| s.x).sum(), sizes.iter().map(|s| s.y).fold(0.0, f32::max));
     let (r, _) = ui.allocate_exact_size(total, Sense::hover());
-    ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_rgb(0x13, 0x16, 0x1b));
+    ui.painter().rect_filled(r, CornerRadius::same(5), pal().well);
     let mut x = r.min.x;
     for ((v, t), sz) in options.iter().zip(&sizes) {
         let cell = Rect::from_min_size(Pos2::new(x, r.min.y), Vec2::new(sz.x, total.y));
         let resp = ui.interact(cell, ui.scope_id().with(("seg", *t)), Sense::click());
         let on = *value == *v;
         if on {
-            ui.painter().rect_filled(cell.shrink(2.0), CornerRadius::same(4), ACCENT.gamma_multiply(0.85));
+            ui.painter().rect_filled(cell.shrink(2.0), CornerRadius::same(4), pal().accent.gamma_multiply(0.85));
         } else if resp.hovered() {
-            ui.painter().rect_filled(cell.shrink(2.0), CornerRadius::same(4), Color32::from_white_alpha(12));
+            ui.painter().rect_filled(cell.shrink(2.0), CornerRadius::same(4), pal().wash(12));
         }
-        let col = if on { Color32::from_rgb(0x0b, 0x1f, 0x1c) } else { token::TEXT_DIM };
+        let col = if on { pal().on_accent } else { pal().text_dim };
         ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, *t, font.clone(), col);
         if resp.clicked() {
             *value = *v;
@@ -1862,6 +1935,7 @@ impl eframe::App for DiskTreeApp {
                 self.hwnd = Some(w.hwnd.get());
             }
         }
+        follow_theme(&ctx);
         self.poll_session(&ctx);
         self.poll_drives();
         self.keyboard(&ctx);
@@ -1885,6 +1959,7 @@ impl eframe::App for DiskTreeApp {
                 }
             });
             self.delete_dialog(&ctx);
+            self.remember_layout(&ctx);
             return;
         }
         // Panes keep their proportions when the window changes size: when the
@@ -1946,6 +2021,7 @@ impl eframe::App for DiskTreeApp {
         if let Some(n) = self.menu_req.take() {
             self.shell_menu(&ctx, n);
         }
+        self.remember_layout(&ctx);
     }
 }
 
@@ -1974,38 +2050,38 @@ fn drive_card(ui: &mut egui::Ui, d: &win::DriveInfo) -> egui::Response {
     p.rect(
         rect,
         CornerRadius::same(8),
-        if hot { Color32::from_rgb(0x26, 0x2c, 0x35) } else { Color32::from_rgb(0x1f, 0x24, 0x2b) },
-        Stroke::new(1.0, if hot { ACCENT.gamma_multiply(0.7) } else { Color32::from_rgb(0x2e, 0x35, 0x3f) }),
+        if hot { pal().card_hot } else { pal().card },
+        Stroke::new(1.0, if hot { pal().accent.gamma_multiply(0.7) } else { pal().card_stroke }),
         StrokeKind::Inside,
     );
     let r = rect.shrink2(Vec2::new(14.0, 12.0));
     let net = d.kind == win::DriveKind::Network;
-    let tint = if net { Color32::from_rgb(0x9f, 0xc4, 0xf0) } else { ACCENT };
+    let tint = if net { pal().network } else { pal().accent };
     icons::paint(p, r.left_top() + Vec2::new(14.0, 15.0), if net { icons::NETWORK } else { icons::DRIVE }, 26.0, tint, "");
     let tx = r.min.x + 44.0;
     let font = FontId::new(14.0, icons::semibold());
-    p.text(Pos2::new(tx, r.min.y), egui::Align2::LEFT_TOP, &letter, font.clone(), token::TEXT);
+    p.text(Pos2::new(tx, r.min.y), egui::Align2::LEFT_TOP, &letter, font.clone(), pal().text);
     let small = FontId::proportional(12.0);
     let name = elide(p, &name, &small, r.max.x - tx).unwrap_or_default();
-    p.text(Pos2::new(tx, r.min.y + 20.0), egui::Align2::LEFT_TOP, name, small.clone(), token::TEXT_DIM);
+    p.text(Pos2::new(tx, r.min.y + 20.0), egui::Align2::LEFT_TOP, name, small.clone(), pal().text_dim);
     let bar = Rect::from_min_max(Pos2::new(tx, r.max.y - 24.0), Pos2::new(r.max.x, r.max.y - 18.0));
     match &d.info {
         Some(v) if v.total > 0 => {
             let frac = (v.used() as f32 / v.total as f32).clamp(0.0, 1.0);
-            p.rect_filled(bar, CornerRadius::same(3), Color32::from_white_alpha(20));
-            let fill = if frac > 0.9 { BAD } else { ACCENT.gamma_multiply(0.9) };
+            p.rect_filled(bar, CornerRadius::same(3), pal().wash(20));
+            let fill = if frac > 0.9 { pal().bad } else { pal().accent.gamma_multiply(0.9) };
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), CornerRadius::same(3), fill);
             p.text(
                 Pos2::new(tx, r.max.y),
                 egui::Align2::LEFT_BOTTOM,
                 format!("{} free of {}", bytes(v.free), bytes(v.total)),
                 small.clone(),
-                token::TEXT_DIM,
+                pal().text_dim,
             );
-            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, format!("{:.0}%", frac * 100.0), small, token::TEXT_DIM);
+            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, format!("{:.0}%", frac * 100.0), small, pal().text_dim);
         }
         _ => {
-            p.text(Pos2::new(tx, r.max.y), egui::Align2::LEFT_BOTTOM, "not responding", small, BAD);
+            p.text(Pos2::new(tx, r.max.y), egui::Align2::LEFT_BOTTOM, "not responding", small, pal().bad);
         }
     }
     resp
@@ -2017,16 +2093,16 @@ fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Res
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(3), ACCENT.gamma_multiply(0.18));
+        p.rect_filled(rect, CornerRadius::same(3), pal().accent.gamma_multiply(0.18));
     }
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), Color32::from_white_alpha(14));
+        p.rect_filled(rect, CornerRadius::same(3), pal().wash(14));
     }
     let r = rect.shrink2(Vec2::new(8.0, 4.0));
     let font = FontId::proportional(13.0);
     let small = FontId::proportional(11.5);
     let letter = d.root.trim_end_matches('\\');
-    p.text(r.left_top(), egui::Align2::LEFT_TOP, letter, FontId::proportional(14.0), token::TEXT);
+    p.text(r.left_top(), egui::Align2::LEFT_TOP, letter, FontId::proportional(14.0), pal().text);
     let net = d.kind == win::DriveKind::Network;
     // Leave room for "NN% used" on the right; long share paths are cut.
     let name = elide(p, &drive_name(d), &font, r.width() - 30.0 - 80.0).unwrap_or_default();
@@ -2035,26 +2111,26 @@ fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Res
         egui::Align2::LEFT_TOP,
         name,
         font,
-        if net { Color32::from_rgb(0x9f, 0xc4, 0xf0) } else { token::TEXT },
+        if net { pal().network } else { pal().text },
     );
     let bar = Rect::from_min_size(r.left_bottom() - Vec2::new(-30.0, 7.0), Vec2::new(r.width() - 30.0 - 170.0, 6.0));
     match &d.info {
         Some(v) if v.total > 0 => {
             let frac = (v.used() as f32 / v.total as f32).clamp(0.0, 1.0);
-            p.rect_filled(bar, CornerRadius::same(2), Color32::from_white_alpha(22));
-            let fill = if frac > 0.9 { Color32::from_rgb(0xe0, 0x6a, 0x5a) } else { ACCENT.gamma_multiply(0.85) };
+            p.rect_filled(bar, CornerRadius::same(2), pal().wash(22));
+            let fill = if frac > 0.9 { pal().bad } else { pal().accent.gamma_multiply(0.85) };
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), CornerRadius::same(2), fill);
             p.text(
                 r.right_bottom(),
                 egui::Align2::RIGHT_BOTTOM,
                 format!("{} free of {}", bytes(v.free), bytes(v.total)),
                 small.clone(),
-                token::TEXT_DIM,
+                pal().text_dim,
             );
-            p.text(r.right_top(), egui::Align2::RIGHT_TOP, format!("{:.0}% used", frac * 100.0), small, token::TEXT_DIM);
+            p.text(r.right_top(), egui::Align2::RIGHT_TOP, format!("{:.0}% used", frac * 100.0), small, pal().text_dim);
         }
         _ => {
-            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, "not responding", small, Color32::from_rgb(0xe0, 0x6a, 0x5a));
+            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, "not responding", small, pal().bad);
         }
     }
     resp
