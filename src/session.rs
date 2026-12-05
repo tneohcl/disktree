@@ -13,7 +13,7 @@
 
 use crate::format::bytes;
 use crate::kind::{Kind, node_kinds};
-use crate::model::{Tree, flags};
+use crate::model::{NONE, Tree, flags};
 use crate::scan::{Progress, ScanRequest, scan};
 use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
@@ -208,6 +208,10 @@ fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, 
     if errors > 0 {
         msg.push_str(&format!("; {} folder{} could not be read", crate::format::count(errors), if errors == 1 { "" } else { "s" }));
     }
+    let streams = sub.stats.stream_errors;
+    if streams > 0 {
+        msg.push_str(&format!("; {} item{}: streams unreadable", crate::format::count(streams), if streams == 1 { "" } else { "s" }));
+    }
     Ok((tree, msg))
 }
 
@@ -278,6 +282,8 @@ struct DeleteJob {
 struct WatchJob {
     generation: u64,
     node: u32,
+    /// The item by name, to find it again after a folder scan.
+    names: Vec<String>,
     path: String,
     verb: String,
     rx: Receiver<Probe>,
@@ -429,8 +435,6 @@ impl Session {
                 wake();
             })
             .expect("spawn scan thread");
-        // Its answer would remove an item from a tree about to be replaced.
-        self.watching = None;
         self.scanning = Some(ScanJob { progress, started: Instant::now(), path, stopped: None, folder: Some((n, self.generation)), rx });
         Ok(())
     }
@@ -596,7 +600,8 @@ impl Session {
                 std::thread::sleep((limit / 4).clamp(Duration::from_millis(10), Duration::from_millis(300)));
             }
         });
-        self.watching = Some(WatchJob { generation: self.generation, node: n, path, verb: verb.to_string(), rx });
+        let names = t.names_below_root(n);
+        self.watching = Some(WatchJob { generation: self.generation, node: n, names, path, verb: verb.to_string(), rx });
     }
 
     /// Apply finished work. Call once per frame.
@@ -655,8 +660,13 @@ impl Session {
         if let Some(w) = &self.watching
             && let Ok(found) = w.rx.try_recv()
         {
-            let w = self.watching.take().unwrap();
-            if w.generation == self.generation {
+            let mut w = self.watching.take().unwrap();
+            // A folder scan since (a full scan or another tree drops the
+            // watcher): the item by name in the new tree.
+            if w.generation != self.generation {
+                w.node = self.tree.as_ref().and_then(|t| t.find_below_root(&w.names)).unwrap_or(NONE);
+            }
+            if w.node != NONE {
                 self.watch_done(w, found, &mut out);
             }
         }

@@ -304,10 +304,12 @@ impl Tree {
     /// a new tree, built and totalled as a scan builds one, so its ids are
     /// new. Hard links are matched by file identity, so a name in `sub` of
     /// a file whose other names lie outside `at` is counted once, as a full
-    /// scan counts it. When the tree was read from the MFT, folders keep the
-    /// index size it gave them (a walk cannot see it). `volume`: the drive's
-    /// space now, to size the "not scanned" filler again, if the tree has
-    /// one. Not for the root, a deleted or made-up item, or a file.
+    /// scan counts it, and every name takes the sizes the walk saw. When the
+    /// tree was read from the MFT, folders keep the index size it gave them
+    /// (a walk cannot see it). `volume`: the drive's space now, for the
+    /// tree's figures and, after a whole-drive walk, to size the "not
+    /// scanned" filler again. Not for the root, a deleted or made-up item,
+    /// or a file.
     pub fn with_folder(&self, at: u32, sub: &Tree, volume: Option<VolumeInfo>) -> Result<Tree, &'static str> {
         let ok = (at as usize) < self.nodes.len() && at != self.root && {
             let nd = &self.nodes[at as usize];
@@ -324,7 +326,9 @@ impl Tree {
             let nd = t.node(c);
             nd.has(flags::SYNTHETIC) && !nd.is_dir() && nd.parent == t.root
         };
-        let had_filler = self.children(self.root).iter().any(|&c| filler(self, c) && !self.nodes[c as usize].has(flags::DELETED));
+        // A whole-drive walk shows the space it could not read as a filler
+        // item, sized from the drive (see `scan`): sized again here.
+        let refill = volume.is_some() && self.stats.mode == ScanMode::Walk && self.stats.volume.is_some() && !self.stats.stopped;
 
         let mut b = TreeBuilder::with_capacity(self.name(self.root), self.nodes.len() + sub.nodes.len());
         let r = &self.nodes[self.root as usize];
@@ -341,12 +345,12 @@ impl Tree {
         while let Some(p) = queue.pop_front() {
             for &c in self.children(p) {
                 let nd = &self.nodes[c as usize];
-                if nd.has(flags::DELETED) || (had_filler && volume.is_some() && filler(self, c)) {
+                if nd.has(flags::DELETED) || (refill && filler(self, c)) {
                     continue;
                 }
                 let idx = if c == at {
                     let s = &sub.nodes[sub.root as usize];
-                    let alloc = if mft { nd.alloc } else { s.alloc };
+                    let alloc = if mft { nd.alloc.max(s.alloc) } else { s.alloc };
                     let fl = (nd.flags & !flags::ERROR) | (s.flags & flags::ERROR);
                     new_at = b.add(map[p as usize], self.name(c), Entry { is_dir: true, size: s.size, alloc, mtime: s.mtime, flags: fl });
                     new_at
@@ -385,8 +389,9 @@ impl Tree {
                 }
                 let crel = format!("{rel}\\{}", sub.name(c).to_lowercase());
                 let mut e = entry(nd);
+                // The walk sees a folder's streams, not its index.
                 if mft && nd.is_dir() && let Some(&a) = old_dirs.get(&crel) {
-                    e.alloc = a;
+                    e.alloc = e.alloc.max(a);
                 }
                 smap[c as usize] = b.add(smap[p as usize], sub.name(c), e);
                 queue.push_back((c, crel));
@@ -394,21 +399,29 @@ impl Tree {
         }
 
         // Link groups by identity: the old tree's names outside `at`, and
-        // every file of `sub`. One name per group counts: one that counted
-        // before if any, else the first met.
+        // every file of `sub`. Groups of one are kept too, so a later scan
+        // of another folder still knows the file. One name per group
+        // counts: the one that counted before when it is outside `at`, the
+        // first new name when it was inside, else the first met. Every name
+        // takes the sizes the walk just saw (they are one file).
         let mut groups: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut counted = std::collections::HashSet::new();
+        let mut counted_inside = std::collections::HashSet::new();
         for (&g, members) in &self.links {
             for &m in members {
+                let nd = &self.nodes[m as usize];
                 let n = map[m as usize];
                 if n != NONE {
                     groups.entry(key(g)).or_default().push(n);
-                    if !self.nodes[m as usize].has(flags::LINK_DUP) {
+                    if !nd.has(flags::LINK_DUP) {
                         counted.insert(n);
                     }
+                } else if !nd.has(flags::DELETED) && !nd.has(flags::LINK_DUP) {
+                    counted_inside.insert(key(g));
                 }
             }
         }
+        let mut fresh: HashMap<u64, u32> = HashMap::new();
         let mut sub_groups: Vec<(&u64, &Vec<u32>)> = sub.links.iter().collect();
         sub_groups.sort_unstable_by_key(|(g, _)| **g);
         for (&g, members) in sub_groups {
@@ -416,25 +429,32 @@ impl Tree {
                 let n = smap[m as usize];
                 if n != NONE {
                     groups.entry(key(g)).or_default().push(n);
+                    fresh.entry(key(g)).or_insert(n);
                 }
             }
         }
-        let mut sub_files: Vec<u32> = smap.iter().copied().filter(|&n| n != NONE && n != new_at).collect();
-        sub_files.retain(|&n| b.nodes[n as usize].flags & flags::DIR == 0);
-        for &n in &sub_files {
+        for (_, &n) in smap.iter().enumerate().filter(|(_, n)| **n != NONE && **n != new_at) {
             // A file of `sub` with no identity counts.
             b.nodes[n as usize].flags &= !flags::LINK_DUP;
         }
         let mut groups: Vec<(u64, Vec<u32>)> = groups.into_iter().collect();
         groups.sort_unstable_by_key(|g| g.0);
         for (g, members) in groups {
-            if members.len() < 2 {
-                if let Some(&n) = members.first() {
-                    b.nodes[n as usize].flags &= !flags::LINK_DUP;
+            if let Some(&f) = fresh.get(&g) {
+                let (size, alloc, mtime) = {
+                    let nd = &b.nodes[f as usize];
+                    (nd.size, nd.alloc, nd.mtime)
+                };
+                for &n in &members {
+                    let nd = &mut b.nodes[n as usize];
+                    (nd.size, nd.alloc, nd.mtime) = (size, alloc, mtime);
                 }
-                continue;
             }
-            let keep = members.iter().copied().find(|n| counted.contains(n)).unwrap_or(members[0]);
+            let keep = if counted_inside.contains(&g) && let Some(&f) = fresh.get(&g) {
+                f
+            } else {
+                members.iter().copied().find(|n| counted.contains(n)).unwrap_or(members[0])
+            };
             for &n in &members {
                 if n == keep {
                     b.nodes[n as usize].flags &= !flags::LINK_DUP;
@@ -447,13 +467,13 @@ impl Tree {
 
         let mut stats = self.stats.clone();
         stats.errors = stats.errors.saturating_sub(old_errors) + sub.stats.errors;
-        stats.stream_errors += sub.stats.stream_errors;
-        let volume = volume.filter(|_| had_filler);
+        // Not added up: a file that failed before and again would count twice.
+        stats.stream_errors = stats.stream_errors.max(sub.stats.stream_errors);
         if volume.is_some() {
             stats.volume = volume.clone();
         }
         let mut t = b.finish(stats.clone());
-        if let Some(v) = volume {
+        if let Some(v) = volume.filter(|_| refill) {
             let used = v.used();
             let total = t.node(t.root).t_alloc;
             if used > total {

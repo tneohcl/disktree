@@ -131,6 +131,8 @@ pub struct DiskTreeApp {
     opening: Option<crossbeam_channel::Receiver<Opened>>,
     /// The tree shown is a saved scan: which, and from when.
     saved_from: Option<String>,
+    /// Sort once the folder scan running now has ended.
+    sort_later: bool,
     /// The folder or saved scan given on the command line, started on the
     /// first frame (after the remembered scan options are in).
     start_with: Option<String>,
@@ -245,6 +247,7 @@ impl DiskTreeApp {
             opening: None,
             saved_from: None,
             start_with: initial,
+            sort_later: false,
             ctx: cc.egui_ctx.clone(),
             rows: Vec::new(),
             rows_dirty: true,
@@ -860,6 +863,9 @@ impl DiskTreeApp {
                 Event::Notice(msg, bad) => self.notice = Some((msg, bad)),
             }
         }
+        if self.sort_later && self.session.scanning().is_none() {
+            self.apply_sort();
+        }
         if self.session.is_busy() || self.session.is_watching() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
@@ -1017,6 +1023,13 @@ impl DiskTreeApp {
     }
 
     fn apply_sort(&mut self) {
+        // A folder scan is building the next tree from this one: sorting
+        // now would copy it. It is sorted when the scan ends.
+        if self.session.scanning().is_some_and(|s| s.is_folder()) {
+            self.sort_later = true;
+            return;
+        }
+        self.sort_later = false;
         let Some(t) = self.session.tree_mut() else { return };
         let (col, desc) = (self.sort, self.sort_desc);
         t.sort_children_by(|t, a, b| {

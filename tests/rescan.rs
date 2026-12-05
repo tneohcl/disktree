@@ -280,3 +280,87 @@ fn a_stopped_folder_scan_changes_nothing() {
     assert!(!refreshed(&ev));
     assert_eq!((s.generation(), s.tree().unwrap().node(0).t_size), before);
 }
+
+fn again_at(t: &Tree, folder: &str, files: &[(&str, u64, u64)]) -> Tree {
+    let mut s = TreeBuilder::new(&format!(r"C:\{folder}"));
+    for &(name, size, id) in files {
+        let n = s.add(R, name, file(size, 1));
+        s.add_link(id, n);
+    }
+    t.with_folder(find(t, &[folder]), &s.finish(ScanStats::default()), None).unwrap()
+}
+
+#[test]
+fn a_linked_file_that_grew_is_seen_at_its_new_size_by_every_name() {
+    let u = again(&linked(true, ScanMode::Walk), &[("y", 200_000, 42)]);
+    assert_eq!(u.node(u.root).t_size, 200_000);
+    assert_eq!(u.node(find(&u, &["a", "x"])).size, 200_000, "the other name is the same file");
+}
+
+#[test]
+fn scanning_the_folder_with_the_counted_name_again_keeps_it_counted_there() {
+    let t = linked(true, ScanMode::Walk);
+    let u = again_at(&t, "a", &[("x", 100_000, 42)]);
+    assert!(!u.node(find(&u, &["a", "x"])).has(flags::LINK_DUP));
+    assert!(u.node(find(&u, &["b", "y"])).has(flags::LINK_DUP), "the untouched folder is unchanged");
+    assert_eq!(u.node(find(&u, &["b"])).t_size, 0);
+}
+
+#[test]
+fn a_file_whose_other_name_moved_away_is_still_known_later() {
+    // a\x and b\y are one file; y moves to c (empty at the scan). Scanning
+    // b and then c again still counts the file once.
+    let mut b = TreeBuilder::new(r"C:\");
+    let a = b.add(R, "a", Entry::dir());
+    let x = b.add(a, "x", file(100_000, 1));
+    let bd = b.add(R, "b", Entry::dir());
+    let y = b.add(bd, "y", Entry { flags: flags::LINK_DUP, ..file(100_000, 1) });
+    b.add(R, "c", Entry::dir());
+    b.add_link(42, x);
+    b.add_link(42, y);
+    let t = b.finish(ScanStats::default());
+    let t = again_at(&t, "b", &[]);
+    let t = again_at(&t, "c", &[("y", 100_000, 42)]);
+    assert_eq!(t.node(t.root).t_size, 100_000);
+}
+
+#[test]
+fn the_drive_figures_are_updated_and_a_filler_can_come_back() {
+    let vol = |used: u64| VolumeInfo { total: 1 << 30, free: (1 << 30) - used, cluster: 4096, fs: "NTFS".into() };
+    let mut b = TreeBuilder::new(r"C:\");
+    let bd = b.add(R, "b", Entry::dir());
+    b.add(bd, "old", file(4096, 1));
+    let t = b.finish(ScanStats { mode: ScanMode::Walk, volume: Some(vol(4096)), ..Default::default() });
+    let u = t.with_folder(find(&t, &["b"]), &walk_of_b(&[("old", 4096, 1)]), Some(vol(16_384))).unwrap();
+    assert_eq!(u.stats.volume.as_ref().unwrap().used(), 16_384);
+    assert_eq!(u.node(find(&u, &["[not scanned: system & unreadable]"])).t_alloc, 12_288);
+    // An MFT tree has no filler; its figures are still updated.
+    let mut m = t.clone();
+    m.stats.mode = ScanMode::Mft;
+    let u = m.with_folder(find(&m, &["b"]), &walk_of_b(&[("old", 4096, 1)]), Some(vol(16_384))).unwrap();
+    assert_eq!(u.stats.volume.as_ref().unwrap().used(), 16_384);
+    assert!(u.find_below_root(&["[not scanned: system & unreadable]".to_string()]).is_none());
+}
+
+#[test]
+fn a_windows_delete_seen_after_a_folder_scan_still_takes_the_item_out() {
+    let (d, _) = fixture();
+    // The item answers "gone" only after the folder scan has finished.
+    let disk = Disk {
+        probe: std::sync::Arc::new(|p: &str| {
+            std::thread::sleep(Duration::from_millis(400));
+            if p.ends_with("s.txt") { disktree::session::Probe::Missing } else { disktree::session::Probe::Present }
+        }),
+        ..Disk::default()
+    };
+    let mut s = Session::new(disk, || {});
+    s.scan(ScanRequest { path: d.path().to_str().unwrap().into(), force_walk: true, skip_streams: true }).unwrap();
+    until(&mut s, |e| e.contains(&Event::Scanned));
+    s.watch_after_command(live(&s, "s.txt"), "delete");
+    s.rescan_folder(live(&s, "big")).unwrap();
+    until(&mut s, refreshed);
+    let ev = until(&mut s, |e| e.contains(&Event::Removed));
+    assert!(ev.iter().any(|e| matches!(e, Event::Notice(m, false) if m.contains("s.txt"))), "{ev:?}");
+    let t = s.tree().unwrap();
+    assert!(!(0..t.nodes.len() as u32).any(|i| t.name(i) == "s.txt" && !t.node(i).has(flags::DELETED)));
+}
