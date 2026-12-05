@@ -299,6 +299,192 @@ impl Tree {
         true
     }
 
+    /// Put `sub`, a fresh scan of folder `at`, in place of what `at` held.
+    /// The old contents are taken out as a delete takes them (marked
+    /// [`flags::DELETED`], so their ids mean nothing now); `sub`'s items are
+    /// added under `at`; every id outside `at` stays as it was. A name in
+    /// `sub` found at the place where the old tree had a name of a file
+    /// hard-linked from outside `at`, with the same sizes, joins that group
+    /// uncounted (the outside name holds the bytes), as a full scan would
+    /// count it. Not for the root, a deleted or made-up item, or a file.
+    pub fn graft(&mut self, at: u32, sub: Tree) -> Result<(), &'static str> {
+        let ok = (at as usize) < self.nodes.len() && at != self.root && {
+            let nd = &self.nodes[at as usize];
+            nd.is_dir() && !nd.has(flags::DELETED)
+        } && !self.is_synthetic(at);
+        if !ok {
+            return Err("only a folder inside the scan can be rescanned on its own");
+        }
+        // Old names of linked files, by their place below `at`.
+        let mut old_links: HashMap<String, u64> = HashMap::new();
+        let mut old_errors = 0u64;
+        let mut stack = vec![(at, String::new())];
+        while let Some((x, rel)) = stack.pop() {
+            if self.nodes[x as usize].has(flags::ERROR) {
+                old_errors += 1;
+            }
+            if let Some(&g) = self.link_of.get(&x) {
+                old_links.insert(rel.clone(), g);
+            }
+            for &c in self.children(x) {
+                let r = format!("{rel}\\{}", self.name(c).to_lowercase());
+                stack.push((c, r));
+            }
+        }
+        // Take the old contents out (hard links outside take over bytes).
+        for c in self.children(at).to_vec() {
+            self.remove_item(c);
+        }
+        let before = self.nodes[at as usize].clone();
+
+        // Add `sub`'s items, parents first.
+        let mut ext_of: HashMap<String, u32> = self.exts.iter().enumerate().map(|(i, e)| (e.clone(), i as u32)).collect();
+        let mut map = vec![NONE; sub.nodes.len()];
+        map[sub.root as usize] = at;
+        let mut order = vec![sub.root];
+        let mut rel_of: HashMap<u32, String> = HashMap::from([(sub.root, String::new())]);
+        let mut i = 0;
+        while i < order.len() {
+            let s = order[i];
+            i += 1;
+            for &c in sub.children(s) {
+                if sub.nodes[c as usize].has(flags::DELETED) || map[c as usize] != NONE {
+                    continue;
+                }
+                let sn = &sub.nodes[c as usize];
+                let name = sub.name(c);
+                let ext_name = &sub.exts[sn.ext as usize];
+                let ext = *ext_of.entry(ext_name.clone()).or_insert_with(|| {
+                    self.exts.push(ext_name.clone());
+                    (self.exts.len() - 1) as u32
+                });
+                let idx = self.nodes.len() as u32;
+                let name_off = self.names.len() as u32;
+                self.names.push_str(name);
+                self.nodes.push(Node {
+                    name_off,
+                    name_len: name.len() as u32,
+                    parent: map[s as usize],
+                    flags: sn.flags & !flags::DELETED,
+                    ext,
+                    size: sn.size,
+                    alloc: sn.alloc,
+                    mtime: sn.mtime,
+                    ..Default::default()
+                });
+                map[c as usize] = idx;
+                rel_of.insert(c, format!("{}\\{}", rel_of[&s], name.to_lowercase()));
+                order.push(c);
+            }
+        }
+        // Child lists: each new folder's (and `at`'s) at the end.
+        for &s in &order {
+            let start = self.children.len() as u32;
+            let kids: Vec<u32> = sub.children(s).iter().map(|&c| map[c as usize]).filter(|&c| c != NONE).collect();
+            self.children.extend_from_slice(&kids);
+            let nd = &mut self.nodes[map[s as usize] as usize];
+            nd.children_start = start;
+            nd.children_len = kids.len() as u32;
+        }
+        let sr = &sub.nodes[sub.root as usize];
+        {
+            let a = &mut self.nodes[at as usize];
+            a.size = sr.size;
+            a.alloc = sr.alloc;
+            a.mtime = sr.mtime;
+            a.flags = (a.flags & !flags::ERROR) | (sr.flags & flags::ERROR);
+        }
+
+        // Hard links. A group in `sub` keeps its own count unless one of
+        // its names matches an old name linked from outside `at`.
+        let outside = |t: &Tree, g: u64| -> Option<u32> {
+            t.links.get(&g)?.iter().copied().find(|&m| {
+                let nd = &t.nodes[m as usize];
+                !nd.has(flags::DELETED) && !nd.has(flags::LINK_DUP)
+            })
+        };
+        let joins = |t: &Tree, s: u32| -> Option<u64> {
+            let g = *old_links.get(rel_of.get(&s)?)?;
+            let held = outside(t, g)?;
+            let (h, n) = (&t.nodes[held as usize], &sub.nodes[s as usize]);
+            (!n.is_dir() && h.size == n.size && h.alloc == n.alloc).then_some(g)
+        };
+        let mut next_key = self.links.keys().max().map_or(0, |m| m.wrapping_add(1));
+        let mut grouped = std::collections::HashSet::new();
+        for members in sub.links.values() {
+            let live: Vec<u32> = members.iter().copied().filter(|&m| map[m as usize] != NONE).collect();
+            grouped.extend(live.iter().copied());
+            let g = match live.iter().find_map(|&m| joins(self, m)) {
+                Some(g) => {
+                    for &m in &live {
+                        self.nodes[map[m as usize] as usize].flags |= flags::LINK_DUP;
+                    }
+                    g
+                }
+                None => {
+                    while self.links.contains_key(&next_key) {
+                        next_key = next_key.wrapping_add(1);
+                    }
+                    next_key
+                }
+            };
+            for &m in &live {
+                self.links.entry(g).or_default().push(map[m as usize]);
+                self.link_of.insert(map[m as usize], g);
+            }
+        }
+        for &s in order.iter().skip(1) {
+            if grouped.contains(&s) {
+                continue;
+            }
+            if let Some(g) = joins(self, s) {
+                let n = map[s as usize];
+                self.nodes[n as usize].flags |= flags::LINK_DUP;
+                self.links.entry(g).or_default().push(n);
+                self.link_of.insert(n, g);
+            }
+        }
+
+        // Totals of the new items, then of `at`, then up to the root.
+        for &s in &order {
+            let nd = &mut self.nodes[map[s as usize] as usize];
+            let file = !nd.is_dir();
+            let dup = nd.has(flags::LINK_DUP);
+            let counted = file && !nd.has(flags::SYNTHETIC);
+            nd.t_size = if dup { 0 } else { nd.size };
+            nd.t_alloc = if dup { 0 } else { nd.alloc };
+            nd.t_files = u64::from(counted);
+            nd.t_dirs = 0;
+            nd.t_mtime = nd.mtime;
+        }
+        for &s in order.iter().skip(1).rev() {
+            let c = self.nodes[map[s as usize] as usize].clone();
+            let p = &mut self.nodes[c.parent as usize];
+            p.t_size += c.t_size;
+            p.t_alloc += c.t_alloc;
+            p.t_files += c.t_files;
+            p.t_dirs += c.t_dirs + u64::from(c.is_dir() && !c.has(flags::SYNTHETIC));
+            p.t_mtime = p.t_mtime.max(c.t_mtime);
+        }
+        let after = self.nodes[at as usize].clone();
+        let mut cur = after.parent;
+        while cur != NONE {
+            let a = &mut self.nodes[cur as usize];
+            a.t_size = a.t_size.saturating_sub(before.t_size) + after.t_size;
+            a.t_alloc = a.t_alloc.saturating_sub(before.t_alloc) + after.t_alloc;
+            a.t_files = a.t_files.saturating_sub(before.t_files) + after.t_files;
+            a.t_dirs = a.t_dirs.saturating_sub(before.t_dirs) + after.t_dirs;
+            let newest = self.children(cur).iter().map(|&c| self.nodes[c as usize].t_mtime).fold(self.nodes[cur as usize].mtime, u64::max);
+            self.nodes[cur as usize].t_mtime = newest;
+            if cur == self.root {
+                break;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        self.stats.errors = self.stats.errors.saturating_sub(old_errors) + sub.stats.errors;
+        Ok(())
+    }
+
     /// Whether `i` is made up by the scanner or lies inside something made
     /// up (the `[orphaned]` folder): its path is not a real place, so
     /// nothing may be done to it on disk.

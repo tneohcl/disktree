@@ -365,6 +365,28 @@ fn f5_keeps_open_folders_and_the_selection() {
 }
 
 #[test]
+fn ctrl_f5_scans_only_the_selected_items_folder() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    key(&mut h, Key::ArrowRight, Modifiers::NONE); // open big
+    key(&mut h, Key::ArrowRight, Modifiers::NONE); // into it
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    fs::write(d.path().join("big").join("three.bin"), vec![5u8; 10]).unwrap();
+    fs::write(d.path().join("small").join("not_yet.bin"), vec![5u8; 10]).unwrap();
+    let scans = h.state().session().generation();
+    key(&mut h, Key::F5, Modifiers::COMMAND);
+    wait(&mut h);
+    assert_eq!(h.state().session().generation(), scans + 1);
+    assert_eq!(files(&h), 5, "big scanned again, small not");
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "same item selected");
+    assert_eq!(h.get_all_by_label("three.bin").count(), 2, "big is still open (in the tree, and in Largest)");
+    assert!(h.state().notice().is_some_and(|n| n.starts_with("Scanned") && n.contains("again")), "{:?}", h.state().notice());
+}
+
+#[test]
 fn arrows_follow_the_largest_list_after_a_click_in_it() {
     let d = fixture();
     let root = d.path().to_str().unwrap().to_string();

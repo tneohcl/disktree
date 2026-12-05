@@ -131,6 +131,9 @@ pub struct DiskTreeApp {
     opening: Option<crossbeam_channel::Receiver<Opened>>,
     /// The tree shown is a saved scan: which, and from when.
     saved_from: Option<String>,
+    /// The folder or saved scan given on the command line, started on the
+    /// first frame (after the remembered scan options are in).
+    start_with: Option<String>,
     /// For workers to wake the window when they finish.
     ctx: egui::Context,
     rows: Vec<(u32, u16)>,
@@ -241,6 +244,7 @@ impl DiskTreeApp {
             csv_job: None,
             opening: None,
             saved_from: None,
+            start_with: initial,
             ctx: cc.egui_ctx.clone(),
             rows: Vec::new(),
             rows_dirty: true,
@@ -272,12 +276,6 @@ impl DiskTreeApp {
             maximized: false,
         };
         app.refresh_drives(&cc.egui_ctx);
-        match initial {
-            // `disktree.exe scan.dtree`: open the saved scan.
-            Some(p) if p.to_ascii_lowercase().ends_with(".dtree") => app.open_scan_file(PathBuf::from(p)),
-            Some(_) => app.start_scan(),
-            None => {}
-        }
         app
     }
 
@@ -291,6 +289,11 @@ impl DiskTreeApp {
         self.sort_desc = layout.sort_desc;
         self.weight = layout.weight;
         self.side = layout.side;
+        self.force_walk = layout.force_walk;
+        self.quick_walk = layout.quick_walk;
+        // The last search runs again on the next scan.
+        self.search.text = layout.search.clone();
+        self.search.ran = Query::parse(&self.search.text).ok().filter(|_| !self.search.text.trim().is_empty());
         self.normal_place = layout.placement;
         self.maximized = layout.placement.is_some_and(|p| p.maximized);
         self.saved_layout = layout;
@@ -316,6 +319,9 @@ impl DiskTreeApp {
             sort_desc: self.sort_desc,
             weight: self.weight,
             side: self.side,
+            search: self.search.text.clone(),
+            force_walk: self.force_walk,
+            quick_walk: self.quick_walk,
         }
     }
 
@@ -476,6 +482,12 @@ impl DiskTreeApp {
             return;
         }
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if k(M::COMMAND, Key::F5) {
+            if self.session.scanning().is_none() {
+                self.rescan_folder(self.selected);
+            }
             return;
         }
         if k(M::NONE, Key::F5) && self.session.scanning().is_none() {
@@ -836,6 +848,10 @@ impl DiskTreeApp {
                     self.saved_from = None;
                     self.on_scanned();
                 }
+                Event::Refreshed(msg) => {
+                    self.on_scanned();
+                    self.notice = Some((msg, false));
+                }
                 Event::ScanFailed(e) => self.error = Some(e),
                 Event::Removed => {
                     self.marked.clear();
@@ -881,11 +897,14 @@ impl DiskTreeApp {
         }
         let path = t.path(n);
         let is_dir = nd.is_dir();
-        let extra: Vec<(u32, &str)> = vec![
+        let mut extra: Vec<(u32, &str)> = vec![
             (3, "disktree: open file location"),
             (1, if is_dir { "disktree: show in treemap" } else { "disktree: show folder in treemap" }),
             (2, "disktree: copy path"),
         ];
+        if is_dir && self.session.rescan_blocked(n).is_none() {
+            extra.push((4, "disktree: scan this folder again"));
+        }
         let extended = ctx.input(|i| i.modifiers.shift);
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
         // The same rules as Delete in the app: no deleting, cutting or
@@ -903,6 +922,7 @@ impl DiskTreeApp {
             Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
             // Explorer opened at the item's folder with the item selected.
             Ok(crate::shellmenu::Pick::Own(3)) => win::show_in_explorer(&path),
+            Ok(crate::shellmenu::Pick::Own(4)) => self.rescan_folder(n),
             Ok(crate::shellmenu::Pick::Shell { verb }) => self.session.watch_after_command(n, &verb),
             Ok(_) => {}
             Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
@@ -917,14 +937,45 @@ impl DiskTreeApp {
                 self.error = None;
                 self.notice = None;
                 self.hide_gap = false;
-                self.keep_place = self.session.tree().map(|t| Place {
-                    root: t.path(t.root),
-                    expanded: self.expanded.iter().filter(|&&n| n != t.root).map(|&n| t.names_below_root(n)).collect(),
-                    selected: (self.selected != NONE).then(|| t.names_below_root(self.selected)),
-                    focus: t.names_below_root(self.focus),
-                });
+                self.keep_place = self.place();
             }
             Err(why) => self.notice = Some((why.into(), true)),
+        }
+    }
+
+    /// Open folders, selection and map focus by name (see [`Place`]).
+    fn place(&self) -> Option<Place> {
+        let t = self.session.tree()?;
+        let live = |n: u32| n != NONE && !t.node(n).has(flags::DELETED);
+        Some(Place {
+            root: t.path(t.root),
+            expanded: self.expanded.iter().filter(|&&n| n != t.root && live(n)).map(|&n| t.names_below_root(n)).collect(),
+            selected: live(self.selected).then(|| t.names_below_root(self.selected)),
+            focus: if live(self.focus) { t.names_below_root(self.focus) } else { Vec::new() },
+        })
+    }
+
+    /// Scan folder `n` again (a file: its folder), keeping the rest of the
+    /// tree and the user's place in it (Ctrl+F5, right-click).
+    fn rescan_folder(&mut self, n: u32) {
+        let Some(t) = self.session.tree() else { return };
+        if n == NONE {
+            return;
+        }
+        let dir = if t.node(n).is_dir() { n } else { t.node(n).parent };
+        let name = t.name(dir).to_string();
+        if dir == t.root {
+            // The whole scan: what F5 does for the place shown.
+            self.target = t.path(t.root);
+            return self.start_scan();
+        }
+        match self.session.rescan_folder(dir, self.quick_walk) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = None;
+                self.keep_place = self.place();
+            }
+            Err(why) => self.notice = Some((format!("Can't scan {name} again: {why}."), true)),
         }
     }
 
@@ -1332,7 +1383,8 @@ impl DiskTreeApp {
                 )
                 .fill(pal().accent)
                 .min_size(Vec2::new(84.0, 26.0));
-                if ui.add(scan_btn).on_hover_text("Scan (F5)").clicked() || enter {
+                if ui.add(scan_btn).on_hover_text("Scan (F5)
+Ctrl+F5: scan only the selected folder again").clicked() || enter {
                     self.target = normalise(&self.target);
                     self.start_scan();
                 }
@@ -1670,6 +1722,10 @@ impl DiskTreeApp {
         }
         if is_dir && ui.button("Show in treemap").clicked() {
             self.focus = n;
+            ui.close();
+        }
+        if is_dir && ui.add_enabled(self.session.rescan_blocked(n).is_none(), egui::Button::new("Scan this folder again")).clicked() {
+            self.rescan_folder(n);
             ui.close();
         }
         ui.separator();
@@ -2780,6 +2836,12 @@ impl eframe::App for DiskTreeApp {
             }
         }
         follow_theme(&ctx);
+        match self.start_with.take() {
+            // `disktree.exe scan.dtree`: open the saved scan.
+            Some(p) if p.to_ascii_lowercase().ends_with(".dtree") => self.open_scan_file(PathBuf::from(p)),
+            Some(_) => self.start_scan(),
+            None => {}
+        }
         self.poll_session(&ctx);
         self.poll_drives();
         self.poll_csv();

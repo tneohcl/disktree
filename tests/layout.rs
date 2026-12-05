@@ -18,6 +18,9 @@ fn sample() -> Layout {
         sort_desc: false,
         weight: Weight::Size,
         side: SideTab::Types,
+        search: " *.mov >1GB path:a=b ".into(),
+        force_walk: true,
+        quick_walk: false,
     }
 }
 
@@ -122,6 +125,8 @@ fn the_window_restores_the_layout_and_writes_changes() {
     let (map, side) = h.state().pane_fractions();
     assert!((map - 0.62).abs() < 0.01 && (side - 0.3).abs() < 0.01, "shares restored: {map} {side}");
     assert_eq!(h.state().layout().sort, SortCol::Name);
+    let l = h.state().layout();
+    assert_eq!((l.search.as_str(), l.force_walk, l.quick_walk), (" *.mov >1GB path:a=b ", true, false), "search and scan options restored");
 
     // Switch the side pane to "Largest files": written about a second later.
     h.get_by_label("Largest files").click();

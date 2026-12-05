@@ -1,5 +1,6 @@
 //! What the window remembers between runs: its place and size, the pane
-//! shares, and how the lists are sorted. Kept as `key=value` lines in
+//! shares, how the lists are sorted, the last search and the scan options.
+//! Kept as `key=value` lines in
 //! `%APPDATA%\disktree\layout.txt`; a missing or damaged file just means
 //! the defaults.
 
@@ -46,6 +47,11 @@ pub struct Layout {
     pub sort_desc: bool,
     pub weight: Weight,
     pub side: SideTab,
+    /// What was typed in the search box (run again on the next scan).
+    pub search: String,
+    /// Options > walk folders instead of reading the MFT; quick walk.
+    pub force_walk: bool,
+    pub quick_walk: bool,
 }
 
 impl Default for Layout {
@@ -58,6 +64,9 @@ impl Default for Layout {
             sort_desc: true,
             weight: Weight::Alloc,
             side: SideTab::Largest,
+            search: String::new(),
+            force_walk: false,
+            quick_walk: false,
         }
     }
 }
@@ -96,6 +105,11 @@ impl Layout {
         let mut maximized = false;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
+            if k.trim() == "search" {
+                // Kept as typed, spaces included.
+                l.search = v.chars().filter(|c| !c.is_control()).take(1000).collect();
+                continue;
+            }
             let (k, v) = (k.trim(), v.trim());
             let num = v.parse::<f32>().ok().filter(|f| f.is_finite());
             match k {
@@ -108,6 +122,10 @@ impl Layout {
                 "side_share" => l.side_share = num.map(|f| f.clamp(0.1, 0.8)).unwrap_or(l.side_share),
                 "sort" => l.sort = SORTS.iter().find(|s| s.1 == v).map(|s| s.0).unwrap_or(l.sort),
                 "sort_order" => l.sort_desc = v != "ascending",
+                "walk" => {
+                    l.force_walk = v.split(',').any(|w| w.trim() == "folders");
+                    l.quick_walk = v.split(',').any(|w| w.trim() == "quick");
+                }
                 "map_by" => l.weight = if v == "size" { Weight::Size } else { Weight::Alloc },
                 "side_tab" => {
                     l.side = match v {
@@ -126,7 +144,7 @@ impl Layout {
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = String::from("# disktree window layout (safe to delete)\n");
+        let mut s = String::from("# disktree settings (safe to delete)\n");
         if let Some(p) = self.placement {
             s += &format!(
                 "x={}\ny={}\nwidth={}\nheight={}\nscale={}\nmaximized={}\n",
@@ -151,6 +169,14 @@ impl Layout {
             SideTab::Search => "search",
         };
         s += &format!("side_tab={side}\n");
+        let walk: Vec<&str> = [(self.force_walk, "folders"), (self.quick_walk, "quick")].iter().filter(|w| w.0).map(|w| w.1).collect();
+        if !walk.is_empty() {
+            s += &format!("walk={}\n", walk.join(","));
+        }
+        let search: String = self.search.chars().filter(|c| !c.is_control()).collect();
+        if !search.is_empty() {
+            s += &format!("search={search}\n");
+        }
         s
     }
 }
