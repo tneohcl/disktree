@@ -137,6 +137,8 @@ Whole-drive scans on one PC (2026-12-05, elevated MFT read, median of 3 runs, pr
 | D: (224k files) | 3.15 s | −0.057 % |
 | E: (223k files) | 1.09 s | −0.002 % |
 
+Memory (2026-12-05, `disktree-cli --walk --quick`, peak working set): C: (886k items) 228 MB, E: (378k items) 121 MB, so about 250 bytes per file or folder at the peak, and a 10-million-item drive would need about 2.5 GB. The MFT read was not measured (it needs an elevated run). A rescan holds the old tree until the new one is ready, so the window briefly needs both.
+
 ## Icon
 
 `assets/disktree.ico` (16–256 px) and `assets/icon_256.png` are drawn by `assets/make_icon.py` (Python + Pillow); rerun it after changing the design. `build.rs` puts the icon and version details into the exe with `rc.exe` from the Windows SDK; without the SDK the build still works, with a warning and no file icon. The window and taskbar icon is the PNG, set in `src/main.rs`.
