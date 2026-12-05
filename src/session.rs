@@ -285,6 +285,9 @@ struct WatchJob {
     node: u32,
     /// The item by name, to find it again after a folder scan.
     names: Vec<String>,
+    /// A folder scan ran meanwhile (finished, stopped or failed): an
+    /// answer seen during it may be out of date.
+    recheck: bool,
     path: String,
     verb: String,
     rx: Receiver<Probe>,
@@ -429,6 +432,9 @@ impl Session {
         // space the snapshot still counts: the drive's figures (and the
         // "not scanned" filler sized from them) wait for the next scan.
         let drive_figures = self.watching.is_none();
+        if let Some(w) = &mut self.watching {
+            w.recheck = true;
+        }
         let root_link = self.root_link;
         let progress = Arc::new(Progress::default());
         let (tx, rx) = bounded(1);
@@ -606,7 +612,7 @@ impl Session {
             }
         });
         let names = t.names_below_root(n);
-        self.watching = Some(WatchJob { generation: self.generation, node: n, names, path, verb: verb.to_string(), rx });
+        self.watching = Some(WatchJob { generation: self.generation, node: n, names, recheck: false, path, verb: verb.to_string(), rx });
     }
 
     /// Apply finished work. Call once per frame.
@@ -669,14 +675,23 @@ impl Session {
             && !folder_scan
             && let Ok(found) = w.rx.try_recv()
         {
-            let w = self.watching.take().unwrap();
-            if w.generation == self.generation {
-                self.watch_done(w, found, &mut out);
-            } else if let Some(n) = self.tree.as_ref().and_then(|t| t.find_below_root(&w.names)) {
-                // A folder scan since (a full scan or another tree drops
-                // the watcher): what was seen may be out of date (a file
-                // restored meanwhile), so look again at the item by name.
-                self.watch_after_command(n, &w.verb);
+            let mut w = self.watching.take().unwrap();
+            // After a folder scan (a full scan or another tree drops the
+            // watcher) the item is found again by name, and "gone" is
+            // looked at once more: the file may have been restored meanwhile.
+            let node = if w.generation == self.generation {
+                Some(w.node)
+            } else {
+                self.tree.as_ref().and_then(|t| t.find_below_root(&w.names))
+            };
+            let stale = w.recheck || w.generation != self.generation;
+            match node {
+                Some(n) if stale && found == Probe::Missing => self.watch_after_command(n, &w.verb),
+                Some(n) => {
+                    w.node = n;
+                    self.watch_done(w, found, &mut out);
+                }
+                None => {}
             }
         }
         out

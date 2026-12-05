@@ -53,7 +53,7 @@ Point it at a drive and see within seconds what takes up the space.
 | Ctrl+F | Search |
 | Ctrl+L | Edit the path box |
 | F5 | Scan again, keeping open folders and the selection where they still exist |
-| Ctrl+F5 | Scan only the selected folder (a file: its folder) again, with a directory walk, and put what it finds in place of its old contents. The rest of the scan is kept as it was, and the window keeps open folders and the selection. Hard links between the folder and the rest are matched by file ID, so they still count once; only a link made since the scan to a file outside the folder counts twice until F5. If the folder itself can't be read to the end it keeps its old contents; folders inside it that can't be read are marked unreadable, as in a scan. Stop leaves the tree unchanged. On the scanned drive or folder itself (or a file directly in it), Ctrl+F5 is F5 |
+| Ctrl+F5 | Scan only the selected folder (a file: its folder) again, with a directory walk, and put what it finds in place of its old contents. The rest of the scan is kept as it was, and the window keeps open folders and the selection. Hard links between the folder and the rest are matched by file ID, so they still count once; only a link made since the scan to a file outside the folder, or one into a folder the scan could not read, counts twice until F5. If the folder itself can't be read to the end it keeps its old contents; folders inside it that can't be read are marked unreadable, as in a scan. Stop leaves the tree unchanged. On the scanned drive or folder itself (or a file directly in it), Ctrl+F5 is F5 |
 
 Windows sends Shift+Delete and Ctrl+C to the app as "cut" and "copy" commands, not as keys; disktree handles both forms.
 
