@@ -181,13 +181,25 @@ mod after_a_windows_command {
         // so it is certain to arrive late.
         let (release, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (r2, a2) = (release.clone(), answered.clone());
-        let (_d, mut s) = setup(move |_| {
+        let probe = move |_: &str| {
             while !r2.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             a2.store(true, Ordering::SeqCst);
             Probe::Missing
+        };
+        // Every worker calls `wake` after it has sent its answer, so a new
+        // wake after the release means the watcher's answer is in the
+        // channel: the polls below are sure to see it if it is not dropped.
+        let wakes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let w2 = wakes.clone();
+        let d = fixture();
+        let disk = Disk { probe: Arc::new(probe), watch_limit: Duration::from_millis(300), ..Disk::default() };
+        let mut s = Session::new(disk, move || {
+            w2.fetch_add(1, Ordering::SeqCst);
         });
+        s.scan(req(d.path().to_str().unwrap())).unwrap();
+        until(&mut s, |_, e| e.contains(&Event::Scanned));
         let watched = node(&s, "small");
         s.watch_after_command(watched, "delete");
         s.scan(req(other.path().to_str().unwrap())).unwrap();
@@ -198,14 +210,15 @@ mod after_a_windows_command {
         }
         assert!(!answered.load(Ordering::SeqCst), "the watcher answered before the rescan ended");
         let files_now = files(&s);
+        let woken = wakes.load(Ordering::SeqCst);
         release.store(true, Ordering::SeqCst);
-        while !answered.load(Ordering::SeqCst) {
+        let t0 = Instant::now();
+        while wakes.load(Ordering::SeqCst) == woken {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the watcher never answered");
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(50));
-        for _ in 0..5 {
-            ev.extend(s.poll());
-        }
+        assert!(answered.load(Ordering::SeqCst));
+        ev.extend(s.poll());
         assert!(!ev.contains(&Event::Removed), "{ev:?}");
         assert_eq!(files(&s), files_now);
     }
