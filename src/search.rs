@@ -68,17 +68,18 @@ impl Query {
         for tok in text.split_whitespace() {
             let lower = tok.to_lowercase();
             // Repeated bounds narrow each other: `>20GB >1GB` is `>20GB`.
+            // Fractions of a byte round toward the stated meaning.
             if let Some(rest) = lower.strip_prefix(">=") {
-                let v = parse_size(rest)?;
+                let v = parse_size(rest)?.ceil() as u64;
                 q.min = Some(q.min.map_or(v, |m| m.max(v)));
             } else if let Some(rest) = lower.strip_prefix('>') {
-                let v = parse_size(rest)?.saturating_add(1);
+                let v = (parse_size(rest)?.floor() as u64).saturating_add(1);
                 q.min = Some(q.min.map_or(v, |m| m.max(v)));
             } else if let Some(rest) = lower.strip_prefix("<=") {
-                let v = parse_size(rest)?;
+                let v = parse_size(rest)?.floor() as u64;
                 q.max = Some(q.max.map_or(v, |m| m.min(v)));
             } else if let Some(rest) = lower.strip_prefix('<') {
-                let v = parse_size(rest)?.checked_sub(1).ok_or("Nothing is smaller than 0 bytes.")?;
+                let v = (parse_size(rest)?.ceil() as u64).checked_sub(1).ok_or("Nothing is smaller than 0 bytes.")?;
                 q.max = Some(q.max.map_or(v, |m| m.min(v)));
             } else if let Some(rest) = lower.strip_prefix("after:") {
                 let v = parse_day(rest, day)?;
@@ -207,12 +208,12 @@ impl Query {
 
 /// Size on disk a search compares: a folder's total, a file's own bytes
 /// (a hard link's second name counts 0 in totals but is as big as the first).
-fn size_of(nd: &crate::model::Node) -> u64 {
+pub fn size_of(nd: &crate::model::Node) -> u64 {
     if nd.is_dir() { nd.t_alloc } else { nd.alloc }
 }
 
 /// `1GB`, `1.5 tb`, `500m`, `100` (bytes).
-fn parse_size(s: &str) -> Result<u64, String> {
+fn parse_size(s: &str) -> Result<f64, String> {
     let s = s.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
@@ -225,7 +226,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
         "t" | "tb" => 1 << 40,
         u => return Err(format!("\"{u}\" is not a size unit: use KB, MB, GB or TB")),
     };
-    Ok((v * mult as f64) as u64)
+    Ok(v * mult as f64)
 }
 
 fn parse_day(s: &str, day: &dyn Fn(i32, u32, u32) -> Option<u64>) -> Result<u64, String> {

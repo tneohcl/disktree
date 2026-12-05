@@ -113,17 +113,16 @@ fn bad_queries_say_why() {
 #[test]
 fn real_dates_use_local_midnight() {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    use windows::Win32::System::Time::FileTimeToSystemTime;
-    // Back to local time by another route: it must read 00:00:00.000 on the
-    // day asked for (winter and summer time both).
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Back to local time by the reverse route, with that day's own summer or
+    // winter offset: it must read 00:00:00.000 on the day asked for.
     for (y, m, d) in [(2025, 1, 15), (2025, 6, 1), (2024, 2, 29)] {
         let ft = disktree::win::local_midnight(y, m, d).unwrap();
         let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-        let (mut local, mut st) = (FILETIME::default(), SYSTEMTIME::default());
+        let (mut utc_st, mut st) = (SYSTEMTIME::default(), SYSTEMTIME::default());
         unsafe {
-            FileTimeToLocalFileTime(&utc, &mut local).unwrap();
-            FileTimeToSystemTime(&local, &mut st).unwrap();
+            FileTimeToSystemTime(&utc, &mut utc_st).unwrap();
+            SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut st).unwrap();
         }
         assert_eq!(
             (st.wYear as i32, st.wMonth as u32, st.wDay as u32, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds),
@@ -160,6 +159,13 @@ fn repeated_terms_narrow_and_strict_operators_are_strict() {
     assert_eq!(names(&t, "<12GB *.mov"), Vec::<String>::new());
     assert_eq!(names(&t, "<=12GB *.mov"), ["render_v002.mov"]);
     assert!(Query::parse_with("<0", &day).is_err());
+    // A fraction of a byte rounds toward what the operator means.
+    let mut b = TreeBuilder::new("X:\\");
+    b.add(0, "four.bin", file(4096, 0));
+    let t4 = b.finish(ScanStats::default());
+    let hit = |s: &str| !q(s).run(&t4, &node_kinds(&t4)).items.is_empty();
+    assert!(hit("<4.0001KB") && !hit("<4KB") && hit("<=4KB"));
+    assert!(hit(">3.9999KB") && !hit(">4KB") && hit(">=4KB") && !hit(">=4.0001KB"));
 }
 
 #[test]

@@ -661,7 +661,7 @@ impl DiskTreeApp {
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
         // The same rules as Delete in the app: no deleting, cutting or
         // renaming of what disktree would refuse to delete.
-        let blocked = self.session.delete_blocked(n);
+        let blocked = self.session.action_blocked(n);
         match crate::shellmenu::show(hwnd, &path, &extra, extended, blocked.is_some()) {
             Ok(crate::shellmenu::Pick::Refused { verb }) => {
                 let why = blocked.unwrap_or("it is protected");
@@ -1810,7 +1810,7 @@ impl DiskTreeApp {
                 body.rows(ROW_H, items.len(), |mut row| {
                     let n = items[row.index()];
                     row.set_selected(n == self.selected);
-                    row.col(|ui| right(ui, &bytes(t.node(n).t_alloc)));
+                    row.col(|ui| right(ui, &bytes(crate::search::size_of(t.node(n)))));
                     row.col(|ui| {
                         let nd = t.node(n);
                         if nd.is_dir() {

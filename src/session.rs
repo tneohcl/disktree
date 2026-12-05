@@ -24,10 +24,14 @@ use std::time::{Duration, Instant};
 /// does not: it is gone, a file became a folder (or back), or a folder on
 /// the way to it became a link (junction) since the scan. A path cannot prove
 /// it is the same item, but this keeps a delete from following a junction
-/// put in place of a folder.
-pub fn changed_since_scan(t: &Tree, n: u32) -> Option<&'static str> {
+/// put in place of a folder. `root_was_link`: whether the scanned folder
+/// itself was a link when the scan finished ([`is_link`]).
+pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'static str> {
     use std::os::windows::fs::MetadataExt;
     const FA_REPARSE: u32 = 0x400;
+    if n == t.root || is_link(&t.path(t.root)) != root_was_link {
+        return Some("the scanned folder itself became a link (or stopped being one) since the scan; rescan");
+    }
     for a in t.ancestry(n).into_iter().filter(|&a| a != t.root) {
         let nd = t.node(a);
         let md = match std::fs::symlink_metadata(t.path(a)) {
@@ -43,6 +47,12 @@ pub fn changed_since_scan(t: &Tree, n: u32) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Whether `path` is itself a link (junction, symbolic link, mount point).
+pub fn is_link(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|md| md.file_attributes() & 0x400 != 0)
 }
 
 /// What a check of a path on disk found.
@@ -132,6 +142,8 @@ pub struct Session {
     deleting: Option<DeleteJob>,
     watching: Option<WatchJob>,
     disk: Disk,
+    /// The scanned folder was a link when the scan finished.
+    root_link: bool,
     /// Called from a worker when its result is ready (the window repaints).
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -146,6 +158,7 @@ impl Session {
             deleting: None,
             watching: None,
             disk,
+            root_link: false,
             wake: Arc::new(wake),
         }
     }
@@ -239,13 +252,20 @@ impl Session {
         }
     }
 
+    /// [`Session::delete_blocked`], then whether `n` still looks like the
+    /// item scanned ([`changed_since_scan`]): the check for anything that
+    /// deletes, cuts or renames, from the app or the Windows menu.
+    pub fn action_blocked(&self, n: u32) -> Option<&'static str> {
+        self.delete_blocked(n).or_else(|| changed_since_scan(self.tree.as_ref()?, n, self.root_link))
+    }
+
     /// Delete `n` on a worker; [`Session::poll`] reports the outcome.
     pub fn delete(&mut self, n: u32, permanent: bool) -> Result<(), &'static str> {
         if let Some(why) = self.delete_blocked(n) {
             return Err(why);
         }
         let t = self.tree.as_ref().ok_or("nothing is scanned")?;
-        if let Some(why) = changed_since_scan(t, n) {
+        if let Some(why) = changed_since_scan(t, n, self.root_link) {
             return Err(why);
         }
         let path = t.path(n);
@@ -293,6 +313,7 @@ impl Session {
             match r {
                 Ok(tree) => {
                     self.kinds = node_kinds(&tree);
+                    self.root_link = is_link(&tree.path(tree.root));
                     self.tree = Some(tree);
                     self.generation += 1;
                     // Anything aimed at the old tree's nodes is void now.

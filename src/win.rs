@@ -137,7 +137,8 @@ fn volume_label(root: &str) -> String {
 /// network drive, also in the extended forms `\\?\UNC\server\share` and
 /// `\\?\H:\`.
 pub fn is_remote(path: &str) -> bool {
-    if path.len() >= 8 && path[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    // Bytes, not str: byte 8 may fall inside a character (C:\资料).
+    if path.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(br"\\?\UNC\")) {
         return true;
     }
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);

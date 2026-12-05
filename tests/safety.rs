@@ -49,6 +49,7 @@ fn extended_network_paths_are_remote() {
     assert!(disktree::win::is_remote("\\\\server\\share"));
     assert!(!disktree::win::is_remote("\\\\?\\C:\\Windows"));
     assert!(!disktree::win::is_remote("\\\\.\\C:"));
+    assert!(!disktree::win::is_remote("C:\\资料\\x"), "no panic when byte 8 is inside a character");
 }
 
 #[test]
@@ -91,7 +92,7 @@ fn a_delete_refuses_items_that_changed_since_the_scan() {
     let mut s = scanned(d.path().to_str().unwrap());
     let t = s.tree().unwrap();
     for n in [node(&s, "keep.txt"), node(&s, "swap"), node(&s, "gone.txt")] {
-        assert_eq!(changed_since_scan(t, n), None, "unchanged at first");
+        assert_eq!(changed_since_scan(t, n, false), None, "unchanged at first");
     }
 
     // A file became a folder; another file disappeared.
@@ -108,10 +109,30 @@ fn a_delete_refuses_items_that_changed_since_the_scan() {
     assert!(ok, "mklink /J (no admin needed)");
 
     let t = s.tree().unwrap();
-    assert!(changed_since_scan(t, node(&s, "swap")).unwrap().contains("changed"));
-    assert!(changed_since_scan(t, node(&s, "gone.txt")).unwrap().contains("no longer"));
-    assert!(changed_since_scan(t, node(&s, "keep.txt")).unwrap().contains("link"));
+    assert!(changed_since_scan(t, node(&s, "swap"), false).unwrap().contains("changed"));
+    assert!(changed_since_scan(t, node(&s, "gone.txt"), false).unwrap().contains("no longer"));
+    assert!(changed_since_scan(t, node(&s, "keep.txt"), false).unwrap().contains("link"));
     let keep = node(&s, "keep.txt");
     assert!(s.delete(keep, true).is_err(), "refused");
     assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's", "the junction's target is untouched");
+}
+
+#[test]
+fn a_scanned_folder_replaced_by_a_junction_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("work");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("keep.txt"), b"precious").unwrap();
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
+    let mut s = scanned(root.to_str().unwrap());
+    let keep = node(&s, "keep.txt");
+    assert_eq!(s.action_blocked(keep), None);
+    fs::rename(&root, d.path().join("work_moved")).unwrap();
+    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&root).arg(&elsewhere).output().unwrap().status.success();
+    assert!(ok);
+    assert!(s.action_blocked(keep).unwrap().contains("link"), "the Windows menu uses this check too");
+    assert!(s.delete(keep, true).is_err());
+    assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
 }

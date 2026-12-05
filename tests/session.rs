@@ -170,7 +170,12 @@ mod after_a_windows_command {
     #[test]
     fn an_answer_after_a_rescan_is_dropped() {
         let other = tempfile::tempdir().unwrap();
-        fs::write(other.path().join("x.bin"), vec![1u8; 10]).unwrap();
+        // Enough items that the watched node's id is a real, removable item
+        // in the new tree too: a stale answer applied there would show.
+        for k in 0..6 {
+            fs::create_dir(other.path().join(format!("d{k}"))).unwrap();
+            fs::write(other.path().join(format!("d{k}")).join("x.bin"), vec![1u8; 10]).unwrap();
+        }
         use std::sync::atomic::{AtomicBool, Ordering};
         // The watcher's answer is held back until the rescan has finished,
         // so it is certain to arrive late.
@@ -183,9 +188,14 @@ mod after_a_windows_command {
             a2.store(true, Ordering::SeqCst);
             Probe::Missing
         });
-        s.watch_after_command(node(&s, "small"), "delete");
+        let watched = node(&s, "small");
+        s.watch_after_command(watched, "delete");
         s.scan(req(other.path().to_str().unwrap())).unwrap();
         let mut ev = until(&mut s, |_, e| e.contains(&Event::Scanned));
+        {
+            let t = s.tree().unwrap();
+            assert!((watched as usize) < t.nodes.len() && watched != t.root, "the stale id names a real item now");
+        }
         assert!(!answered.load(Ordering::SeqCst), "the watcher answered before the rescan ended");
         let files_now = files(&s);
         release.store(true, Ordering::SeqCst);
