@@ -76,6 +76,9 @@ pub fn probe_path(path: &str) -> Probe {
 
 /// Deletes a path, permanently (`true`) or to the Recycle Bin. `Ok(false)`:
 /// the user cancelled in a Windows dialog.
+/// Runs a scan: [`crate::scan::scan`] or a stand-in (tests).
+pub type ScanFn = Arc<dyn Fn(&ScanRequest, &Progress) -> Result<Tree, String> + Send + Sync>;
+
 pub type DeleteFn = Arc<dyn Fn(&str, bool) -> Result<bool, String> + Send + Sync>;
 
 /// How the session reaches the disk. [`Disk::default`] is the real disk.
@@ -87,7 +90,7 @@ pub struct Disk {
     /// How long to watch an item after a Windows menu command.
     pub watch_limit: Duration,
     /// The scanner ([`crate::scan::scan`]).
-    pub scan: Arc<dyn Fn(&ScanRequest, &Progress) -> Result<Tree, String> + Send + Sync>,
+    pub scan: ScanFn,
     /// After Stop, how long to wait for the scanner to hand over what it
     /// read before letting go of it (a call to a dead share can hang).
     pub stop_grace: Duration,
