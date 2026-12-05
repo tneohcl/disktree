@@ -1020,6 +1020,10 @@ impl DiskTreeApp {
     // ---------------------------------------------------------------- UI parts
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // A narrow window gets a compact toolbar: the right-hand buttons show
+        // only their icons (the tooltips still say what they do) and the
+        // path box takes what is left, so nothing overlaps.
+        let compact = ui.available_width() < 1080.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             // Wordmark.
@@ -1032,7 +1036,7 @@ impl DiskTreeApp {
             let mut refresh = false;
             ui.add_enabled_ui(!busy, |ui| {
                 let picker = egui::ComboBox::from_id_salt("drive_picker")
-                    .width(250.0)
+                    .width(if compact { 170.0 } else { 250.0 })
                     .height(640.0)
                     .selected_text(self.target_text())
                     .show_ui(ui, |ui| {
@@ -1062,8 +1066,10 @@ impl DiskTreeApp {
                 self.target = root;
                 self.start_scan();
             }
+            // Room for Scan and the right-hand buttons.
+            let reserve = if compact { 230.0 } else { 460.0 };
             let te = ui.add_sized(
-                [260.0, 26.0],
+                [(ui.available_width() - reserve).clamp(110.0, 260.0), 26.0],
                 egui::TextEdit::singleline(&mut self.target)
                     .id(egui::Id::unique("target_path"))
                     .hint_text("Folder or \\\\server\\share   Ctrl+L"),
@@ -1122,7 +1128,7 @@ impl DiskTreeApp {
                 });
                 if self.elevated {
                     // The badge is also the way back: a click opens one item.
-                    let badge = pill(ui, icons::SHIELD, "Administrator", pal().accent);
+                    let badge = pill(ui, icons::SHIELD, if compact { "Admin" } else { "Administrator" }, pal().accent);
                     let badge = ui
                         .interact(badge.rect, badge.id.with("admin_menu"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1139,8 +1145,7 @@ impl DiskTreeApp {
                             self.run_as_user(ui.ctx());
                         }
                     });
-                } else if ui
-                    .add(egui::Button::new(icon_text(icons::SHIELD, "Run as administrator")).min_size(Vec2::new(0.0, 26.0)))
+                } else if toolbar_button(ui, icons::SHIELD, "Run as administrator", compact, true)
                     .on_hover_text(
                         "Reading the master file table needs admin rights and is much faster.\nWindows will ask you to approve (UAC).",
                     )
@@ -1149,8 +1154,7 @@ impl DiskTreeApp {
                     self.run_as_admin(ui.ctx());
                 }
                 if self.session.tree().is_some()
-                    && ui
-                        .add_enabled(!busy, egui::Button::new(icon_text(icons::SAVE, "Save as CSV")).min_size(Vec2::new(0.0, 26.0)))
+                    && toolbar_button(ui, icons::SAVE, "Save as CSV", compact, !busy)
                         .on_hover_text("Save every file and folder of this scan as a CSV file (opens in Excel).")
                         .clicked()
                 {
@@ -2398,6 +2402,19 @@ fn style_with(s: &mut egui::Style, p: &Palette) {
 }
 
 /// Icon followed by text, for buttons.
+/// A toolbar button: icon and text, or only the icon when `compact` (its
+/// name stays readable to screen readers and tests).
+fn toolbar_button(ui: &mut egui::Ui, ch: char, text: &str, compact: bool, enabled: bool) -> egui::Response {
+    let label = if compact && !icons::icon(ch, 13.0, Color32::WHITE, "").text().is_empty() {
+        RichText::new(ch.to_string()).font(FontId::new(14.0, icons::family()))
+    } else {
+        icon_text(ch, text)
+    };
+    let r = ui.add_enabled(enabled, egui::Button::new(label).min_size(Vec2::new(if compact { 30.0 } else { 0.0 }, 26.0)));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    r
+}
+
 fn icon_text(ch: char, text: &str) -> RichText {
     if icons::icon(ch, 13.0, Color32::WHITE, "").text().is_empty() {
         RichText::new(text)

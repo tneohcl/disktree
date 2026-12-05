@@ -394,3 +394,22 @@ fn a_file_type_lists_its_files() {
     h.run_steps(3);
     assert!(h.query_by_label_contains("2 items").is_some(), "Search shows the two .bin files");
 }
+
+#[test]
+fn the_toolbar_fits_the_smallest_window() {
+    let d = fixture();
+    let p = d.path().to_str().unwrap().to_string();
+    for w in [800.0, 1000.0, 1200.0] {
+        let p = p.clone();
+        let mut h = Harness::builder().with_size([w, 500.0]).build_eframe(move |cc| DiskTreeApp::new(cc, Some(p.clone())));
+        wait(&mut h);
+        let scan = h.get_by_label_contains("Scan").rect();
+        // The path box: the only text box on the Largest files tab.
+        let path = h.get_by_role(egui::Role::TextInput).rect();
+        for name in ["Save as CSV", "Run as administrator"] {
+            let b = h.get_by_label(name).rect();
+            assert!(scan.max.x <= b.min.x && path.max.x <= b.min.x, "{w}: {name} overlaps the path box or Scan");
+            assert!(b.max.x <= w, "{w}: {name} is cut off");
+        }
+    }
+}
