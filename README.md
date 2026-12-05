@@ -126,6 +126,14 @@ cargo test --release
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 
+Whole-drive scans on one PC (2026-12-05, elevated MFT read, median of 3 runs, program start included; "gap" is the total minus Windows' used space):
+
+| Drive | Time | Gap |
+|---|---|---|
+| C: (762k files) | 0.89 s | −0.090 % |
+| D: (224k files) | 3.15 s | −0.057 % |
+| E: (223k files) | 1.09 s | −0.002 % |
+
 ## Icon
 
 `assets/disktree.ico` (16–256 px) and `assets/icon_256.png` are drawn by `assets/make_icon.py` (Python + Pillow); rerun it after changing the design. `build.rs` puts the icon and version details into the exe with `rc.exe` from the Windows SDK; without the SDK the build still works, with a warning and no file icon. The window and taskbar icon is the PNG, set in `src/main.rs`.
