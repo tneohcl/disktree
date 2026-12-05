@@ -51,6 +51,14 @@ fn search_help(ui: &mut egui::Ui) {
     });
 }
 
+/// Which pane splitter a press started on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Splitter {
+    None,
+    Map,
+    Side,
+}
+
 /// The Search tab: what was typed and what it found in the current tree.
 #[derive(Default)]
 struct Search {
@@ -133,6 +141,10 @@ pub struct DiskTreeApp {
     side_frac: f32,
     last_avail: Vec2,
     map_top: f32,
+    /// X of the splitter left of the side pane in the last frame.
+    side_left: f32,
+    /// The splitter being dragged, if the current press started on one.
+    splitter: Splitter,
     /// Where the layout is remembered between runs (the real app only).
     layout_file: Option<PathBuf>,
     /// The layout as last written, and since when the window differs.
@@ -200,6 +212,8 @@ impl DiskTreeApp {
             side_frac: 0.0,
             last_avail: Vec2::ZERO,
             map_top: 0.0,
+            side_left: 0.0,
+            splitter: Splitter::None,
             layout_file: None,
             saved_layout: Layout::default(),
             layout_dirty_since: None,
@@ -312,6 +326,12 @@ impl DiskTreeApp {
 
     pub fn pane_fractions(&self) -> (f32, f32) {
         (self.map_frac, self.side_frac)
+    }
+
+    /// X of the splitter left of the side pane in the last frame (for layout
+    /// checks).
+    pub fn side_left_edge(&self) -> f32 {
+        self.side_left
     }
 
     /// Y of the splitter above the map in the last frame (for layout checks).
@@ -630,6 +650,7 @@ impl DiskTreeApp {
         let path = t.path(n);
         let is_dir = nd.is_dir();
         let extra: Vec<(u32, &str)> = vec![
+            (3, "disktree: open file location"),
             (1, if is_dir { "disktree: show in treemap" } else { "disktree: show folder in treemap" }),
             (2, "disktree: copy path"),
         ];
@@ -648,6 +669,8 @@ impl DiskTreeApp {
                 self.picked = None;
             }
             Ok(crate::shellmenu::Pick::Own(2)) => ctx.copy_text(path),
+            // Explorer opened at the item's folder with the item selected.
+            Ok(crate::shellmenu::Pick::Own(3)) => win::show_in_explorer(&path),
             Ok(crate::shellmenu::Pick::Shell { verb }) => self.session.watch_after_command(n, &verb),
             Ok(_) => {}
             Err(e) => self.notice = Some((format!("Windows menu unavailable: {e}"), true)),
@@ -2305,14 +2328,34 @@ impl eframe::App for DiskTreeApp {
         let resized = (avail - self.last_avail).length() > 0.5;
         self.last_avail = avail;
         // Learn new shares only from a splitter drag, so rounding and content
-        // changes can never make a pane creep.
-        let dragging = ctx.input(|i| i.pointer.primary_down());
+        // changes can never make a pane creep. A drag of a splitter is a press
+        // that started on that splitter; any other press (a click on a row)
+        // keeps the panes pinned, or a wide name in the side pane would widen
+        // it a little on every click.
+        // Decided when the button goes down and kept until it is released,
+        // because the splitter moves away from the press point as it is dragged.
+        const GRAB: f32 = 8.0;
+        let (down, pressed, origin) =
+            ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.press_origin()));
+        if !down {
+            self.splitter = Splitter::None;
+        } else if pressed && let Some(p) = origin {
+            self.splitter = if (p.y - self.map_top).abs() <= GRAB {
+                Splitter::Map
+            } else if (p.x - self.side_left).abs() <= GRAB && p.y < self.map_top {
+                Splitter::Side
+            } else {
+                Splitter::None
+            };
+        }
+        let drag_map = self.splitter == Splitter::Map;
+        let drag_side = self.splitter == Splitter::Side;
         let map_h = (avail.y * self.map_frac).clamp(MIN_MAP_H, (avail.y - MIN_TREE_H).max(MIN_MAP_H));
         let mut map_panel = egui::Panel::bottom("treemap").resizable(true).min_size(MIN_MAP_H).max_size((avail.y - MIN_TREE_H).max(MIN_MAP_H));
         // Outside a splitter drag the pane is pinned to its share every
         // frame: egui rounds panel sizes to physical pixels, and at 150%
         // scaling that rounding made the map creep a little on each repaint.
-        if resized || !dragging {
+        if resized || !drag_map {
             map_panel = map_panel.exact_size(map_h);
         } else {
             map_panel = map_panel.default_size(map_h);
@@ -2323,7 +2366,7 @@ impl eframe::App for DiskTreeApp {
         self.map_top = mr.response.rect.min.y;
         // The panel's outer height is the space it took from the window.
         let got_h = avail.y - ui.available_height();
-        if dragging && !resized && avail.y > 0.0 && (got_h - map_h).abs() > 1.5 {
+        if drag_map && !resized && avail.y > 0.0 && (got_h - map_h).abs() > 1.5 {
             self.map_frac = (got_h / avail.y).clamp(0.1, 0.9);
         }
         let row_w = ui.available_width();
@@ -2332,16 +2375,17 @@ impl eframe::App for DiskTreeApp {
         }
         let side_w = (row_w * self.side_frac).clamp(MIN_SIDE_W, (row_w - MIN_TREE_W).max(MIN_SIDE_W));
         let mut side_panel = egui::Panel::right("side").resizable(true).min_size(MIN_SIDE_W).max_size((row_w - MIN_TREE_W).max(MIN_SIDE_W));
-        if resized || !dragging {
+        if resized || !drag_side {
             side_panel = side_panel.exact_size(side_w);
         } else {
             side_panel = side_panel.default_size(side_w);
         }
-        side_panel.show(ui, |ui| {
+        let sr = side_panel.show(ui, |ui| {
             self.side_panel(ui);
         });
+        self.side_left = sr.response.rect.min.x;
         let got_w = row_w - ui.available_width();
-        if dragging && !resized && row_w > 0.0 && (got_w - side_w).abs() > 1.5 {
+        if drag_side && !resized && row_w > 0.0 && (got_w - side_w).abs() > 1.5 {
             self.side_frac = (got_w / row_w).clamp(0.1, 0.8);
         }
         egui::CentralPanel::default().show(ui, |ui| {
