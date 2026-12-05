@@ -123,6 +123,9 @@ pub struct DiskTreeApp {
     /// user last clicked in, not the tree; and the row to scroll that list to.
     nav_list: bool,
     list_scroll: Option<usize>,
+    csv_job: Option<CsvJob>,
+    /// For workers to wake the window when they finish.
+    ctx: egui::Context,
     rows: Vec<(u32, u16)>,
     rows_dirty: bool,
     sort: SortCol,
@@ -163,6 +166,14 @@ pub struct DiskTreeApp {
     /// Window place and size while not maximized, and whether it is.
     normal_place: Option<Placement>,
     maximized: bool,
+}
+
+/// A CSV file being written.
+struct CsvJob {
+    file: PathBuf,
+    rows: u64,
+    start: Instant,
+    rx: crossbeam_channel::Receiver<Result<(), String>>,
 }
 
 /// Open folders, selection and map focus by name, to restore after a rescan.
@@ -213,6 +224,8 @@ impl DiskTreeApp {
             keep_place: None,
             nav_list: false,
             list_scroll: None,
+            csv_job: None,
+            ctx: cc.egui_ctx.clone(),
             rows: Vec::new(),
             rows_dirty: true,
             sort: SortCol::Alloc,
@@ -935,14 +948,35 @@ impl DiskTreeApp {
         let base = if base.is_empty() { "scan" } else { base };
         let suggested = if results { format!("disktree_{base}_search.csv") } else { format!("disktree_{base}.csv") };
         let Some(file) = win::save_csv_dialog(self.hwnd, &suggested) else { return };
+        // The text is made here (under a second for a million rows); the
+        // file is written on a worker, so a slow share does not hold up the
+        // window.
         let start = Instant::now();
-        let r = std::fs::File::create(&file).and_then(|f| match (&self.search.found, results) {
-            (Some(Ok(found)), true) => crate::export::write_items(t, &found.items, f),
-            _ => crate::export::write_tree(t, f),
+        let mut buf = Vec::new();
+        let rows = match (&self.search.found, results) {
+            (Some(Ok(found)), true) => crate::export::write_items(t, &found.items, &mut buf),
+            _ => crate::export::write_tree(t, &mut buf),
+        }
+        .unwrap_or(0);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx.clone();
+        let target = file.clone();
+        let _ = std::thread::Builder::new().name("csv".into()).spawn(move || {
+            let _ = tx.send(std::fs::write(&target, buf).map_err(|e| e.to_string()));
+            ctx.request_repaint();
         });
+        self.notice = Some((format!("Saving {} rows to {} ...", count(rows), file.display()), false));
+        self.csv_job = Some(CsvJob { file, rows, start, rx });
+    }
+
+    /// Report the CSV file once it is written.
+    fn poll_csv(&mut self) {
+        let Some(job) = &self.csv_job else { return };
+        let Ok(r) = job.rx.try_recv() else { return };
+        let job = self.csv_job.take().unwrap();
         self.notice = Some(match r {
-            Ok(rows) => (format!("Saved {} rows to {} ({:.1} s)", count(rows), file.display(), start.elapsed().as_secs_f32()), false),
-            Err(e) => (format!("Could not save {}: {e}", file.display()), true),
+            Ok(()) => (format!("Saved {} rows to {} ({:.1} s)", count(job.rows), job.file.display(), job.start.elapsed().as_secs_f32()), false),
+            Err(e) => (format!("Could not save {}: {e}", job.file.display()), true),
         });
     }
 
@@ -2434,6 +2468,7 @@ impl eframe::App for DiskTreeApp {
         follow_theme(&ctx);
         self.poll_session(&ctx);
         self.poll_drives();
+        self.poll_csv();
         self.keyboard(&ctx);
 
         egui::Panel::top("toolbar").show(ui, |ui| {

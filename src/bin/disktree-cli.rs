@@ -75,7 +75,7 @@ fn main() {
             start.elapsed().as_secs_f64()
         );
         for &n in found.items.iter().take(top) {
-            println!("  {:>10}  {}", bytes(t.node(n).t_alloc), t.path(n));
+            println!("  {:>10}  {}", bytes(disktree::search::size_of(t.node(n))), t.path(n));
         }
         if let Some(f) = &csv {
             save_csv(f, |w| disktree::export::write_items(&t, &found.items, w));
