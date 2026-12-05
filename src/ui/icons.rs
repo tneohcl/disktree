@@ -25,6 +25,7 @@ pub const DELETE: char = '\u{E74D}';
 pub const REFRESH: char = '\u{E72C}';
 pub const SEARCH: char = '\u{E721}';
 pub const SAVE: char = '\u{E74E}';
+pub const CLOSE: char = '\u{E711}';
 
 static HAVE_ICONS: AtomicBool = AtomicBool::new(false);
 

@@ -46,9 +46,10 @@ pub fn is_drive_root(p: &str) -> bool {
         && b[1] == b':'
 }
 
-/// Normalise to `C:\` or `C:\folder` (no trailing slash).
+/// Normalise to `C:\` or `C:\folder` (no trailing slash). Stray quotes are
+/// dropped: Explorer's `"exe" "%1"` hands a drive over as `C:"`.
 pub fn normalise(p: &str) -> String {
-    let p = p.trim().replace('/', "\\");
+    let p = p.trim().trim_matches('"').trim().replace('/', "\\");
     if is_drive_root(&p) {
         return format!("{}:\\", p[..1].to_ascii_uppercase());
     }
@@ -132,4 +133,10 @@ pub fn counted_alloc(t: &Tree) -> u64 {
         .map(|&c| t.node(c).t_alloc)
         .sum();
     t.node(t.root).t_alloc - synthetic
+}
+
+/// The space Windows says is used that the scan could not see (the
+/// "not scanned" filler), 0 when everything was read.
+pub fn unscanned(t: &Tree) -> u64 {
+    t.node(t.root).t_alloc - counted_alloc(t)
 }

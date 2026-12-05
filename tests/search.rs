@@ -80,6 +80,23 @@ fn folders_only_when_asked_and_counted_once() {
 }
 
 #[test]
+fn is_unreadable_lists_the_folders_that_could_not_be_listed() {
+    let mut b = TreeBuilder::new("X:\\");
+    let open = b.add(0, "open", Entry::dir());
+    b.add(open, "a.bin", file(GB, 0));
+    let locked = b.add(0, "locked", Entry::dir());
+    let deep = b.add(open, "deep", Entry::dir());
+    b.mark(locked, disktree::model::flags::ERROR);
+    b.mark(deep, disktree::model::flags::ERROR);
+    let t = b.finish(ScanStats::default());
+    let mut got = names(&t, "is:unreadable");
+    got.sort();
+    assert_eq!(got, ["deep", "locked"], "folders only, never the readable ones");
+    assert_eq!(names(&t, "is:unreadable lock"), ["locked"], "combines with a name");
+    assert!(Query::parse_with("is:big", &day).unwrap_err().contains("not a filter"));
+}
+
+#[test]
 fn bad_queries_say_why() {
     let bad = |s: &str| Query::parse_with(s, &day).unwrap_err();
     assert!(bad("").contains("Type what to find"));

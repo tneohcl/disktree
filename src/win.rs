@@ -1,4 +1,5 @@
-//! Thin Windows helpers: elevation, drives, volume info, Explorer, time.
+//! Thin Windows helpers: elevation, drives, volume info, Explorer (and its
+//! right-click menu entry), time, Save As dialog.
 
 use crate::model::VolumeInfo;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -255,6 +256,96 @@ pub fn relaunch_as_admin(args: &[&str]) -> bool {
         )
     };
     r.0 as isize > 32
+}
+
+/// Explorer's "Scan with disktree" entries, for this user only (no admin
+/// needed): right-click a folder, the empty space inside a folder, or a drive.
+/// Each is (key under HKEY_CURRENT_USER, the placeholder Explorer fills in).
+const MENU_KEYS: [(&str, &str); 3] = [
+    ("Software\\Classes\\Directory\\shell\\disktree", "%1"),
+    ("Software\\Classes\\Directory\\Background\\shell\\disktree", "%V"),
+    ("Software\\Classes\\Drive\\shell\\disktree", "%1"),
+];
+
+/// The command Explorer runs: `"exe" "%1"`. For a drive Explorer gives
+/// `C:\`, which arrives as `C:"` (the backslash escapes the quote);
+/// [`crate::scan::normalise`] turns that back into `C:\`.
+pub fn explorer_menu_command(exe: &str, placeholder: &str) -> String {
+    format!("\"{exe}\" \"{placeholder}\"")
+}
+
+/// Whether this user has the entry, and the program it starts.
+pub fn explorer_menu() -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let key = HSTRING::from(format!("{}\\command", MENU_KEYS[0].0));
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &key, PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len))
+    };
+    if r.is_err() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+    // `"exe" "%1"` -> exe
+    Some(s.trim_start_matches('"').split('"').next().unwrap_or("").to_string())
+}
+
+/// Add (for this program's exe) or remove the entries. Only this user's
+/// settings change; removing deletes only disktree's own keys.
+pub fn set_explorer_menu(on: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteTreeW, RegSetValueExW,
+    };
+    if !on {
+        for (key, _) in MENU_KEYS {
+            let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+            if r.is_err() && r != ERROR_FILE_NOT_FOUND {
+                return Err(format!("could not remove {key}: {}", r.to_hresult().message()));
+            }
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().to_string();
+    let set = |key: &str, name: Option<&str>, value: &str| -> Result<(), String> {
+        let mut h = HKEY::default();
+        let r = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if r.is_err() {
+            return Err(format!("could not write {key}: {}", r.to_hresult().message()));
+        }
+        let data: Vec<u8> = wide(value).iter().flat_map(|u| u.to_le_bytes()).collect();
+        let name = name.map(HSTRING::from);
+        let r = unsafe {
+            let r = RegSetValueExW(h, name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null()), None, REG_SZ, Some(&data));
+            let _ = RegCloseKey(h);
+            r
+        };
+        if r.is_err() {
+            return Err(format!("could not write {key}: {}", r.to_hresult().message()));
+        }
+        Ok(())
+    };
+    for (key, placeholder) in MENU_KEYS {
+        set(key, None, "Scan with disktree")?;
+        set(key, Some("Icon"), &format!("\"{exe}\",0"))?;
+        set(&format!("{key}\\command"), None, &explorer_menu_command(&exe, placeholder))?;
+    }
+    Ok(())
 }
 
 /// FILETIME (100 ns ticks since 1601 UTC) to a local "YYYY-MM-DD HH:MM" string.

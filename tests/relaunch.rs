@@ -57,6 +57,32 @@ fn round_trip_through_command_line_to_argv() {
     assert_eq!(windows_split(&line), CASES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
 }
 
+/// Explorer's "Scan with disktree" fills the placeholder in the command it
+/// was given and starts it. Whatever it hands over must reach the scan as the
+/// folder that was clicked, including a drive root (`"C:\"` -> `C:"`).
+#[test]
+fn explorer_menu_command_reaches_the_scan_as_the_clicked_folder() {
+    use disktree::scan::normalise;
+    use disktree::win::explorer_menu_command;
+    let cmd = explorer_menu_command("C:\\Program Files\\disktree\\disktree.exe", "%1");
+    assert_eq!(cmd, "\"C:\\Program Files\\disktree\\disktree.exe\" \"%1\"");
+    for (clicked, want) in [
+        ("C:\\", "C:\\"),
+        ("H:\\", "H:\\"),
+        ("D:\\_DEV", "D:\\_DEV"),
+        ("D:\\My Stuff", "D:\\My Stuff"),
+        ("E:\\a b\\c", "E:\\a b\\c"),
+    ] {
+        let line = cmd.replace("%1", clicked);
+        // CommandLineToArgvW wants the program first; windows_split adds a
+        // dummy one, so drop the real exe name from the line.
+        let args = line.split_once("\" ").unwrap().1;
+        let got = windows_split(args);
+        assert_eq!(got.len(), 1, "one argument for {clicked:?}: {got:?}");
+        assert_eq!(normalise(&got[0]), want, "clicked {clicked:?}, got {:?}", got[0]);
+    }
+}
+
 #[test]
 fn round_trip_through_a_real_process() {
     let exe = env!("CARGO_BIN_EXE_disktree-cli");

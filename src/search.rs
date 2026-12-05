@@ -10,6 +10,7 @@
 //! before:2024-01-01  modified before that day
 //! type:video         a kind from the legend (video, images, AI models, ...)
 //! type:folder        folders instead of files
+//! is:unreadable      folders that could not be listed (no permission)
 //! ```
 //!
 //! Terms are combined with AND. Matching ignores case. Without `type:folder`
@@ -37,6 +38,8 @@ pub struct Query {
     before: Option<u64>,
     kinds: Vec<Kind>,
     folders: bool,
+    /// Only folders that could not be listed.
+    unreadable: bool,
 }
 
 /// What a search found.
@@ -78,6 +81,12 @@ impl Query {
                         q.kinds.push(parse_kind(name)?);
                     }
                 }
+            } else if let Some(rest) = lower.strip_prefix("is:") {
+                if !matches!(rest, "unreadable" | "error" | "denied") {
+                    return Err(format!("\"{tok}\" is not a filter. Try is:unreadable"));
+                }
+                q.unreadable = true;
+                q.folders = true;
             } else {
                 let alts: Vec<Vec<char>> = lower
                     .split(';')
@@ -113,6 +122,9 @@ impl Query {
     pub fn matches(&self, t: &Tree, kinds: &[Kind], n: u32) -> bool {
         let nd = t.node(n);
         if n == t.root || nd.has(flags::DELETED) || nd.has(flags::SYNTHETIC) || nd.is_dir() != self.folders {
+            return false;
+        }
+        if self.unreadable && !nd.has(flags::ERROR) {
             return false;
         }
         if self.min.is_some_and(|m| nd.t_alloc < m) || self.max.is_some_and(|m| nd.t_alloc > m) {

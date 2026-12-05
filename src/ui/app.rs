@@ -3,7 +3,7 @@ use super::icons;
 use super::layout::{Layout, Placement, SideTab, SortCol};
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
-use crate::scan::{ScanRequest, counted_alloc, normalise};
+use crate::scan::{ScanRequest, counted_alloc, normalise, unscanned};
 use crate::search::{Found, Query};
 use crate::session::{Disk, Event, Session};
 use crate::treemap::{self, LayoutOpts, Rect as TRect, Smaller, Tile, TileKind, Weight};
@@ -20,7 +20,14 @@ use std::time::{Duration, Instant};
 const ROW_H: f32 = 24.0;
 
 /// The search syntax, shown under the search box: (example, meaning).
-const SEARCH_HELP: [(&str, &str); 8] = [
+/// What the "[not scanned]" row and the admin bar stand for.
+const UNSCANNED_HELP: &str = "Windows says this much of the drive is used, but disktree could not read it.\n\
+Without administrator rights Windows hides some of its own data:\n\
+restore points and shadow copies (System Volume Information),\n\
+the NTFS file table itself, other users' folders and some system folders.\n\n\
+Run as administrator to read the whole drive (much faster, too).";
+
+const SEARCH_HELP: [(&str, &str); 9] = [
     ("*.mov   render", "name (wildcards * and ?)"),
     ("*.mov;*.mp4", "either pattern"),
     ("\\cache\\", "anywhere in the path"),
@@ -29,6 +36,7 @@ const SEARCH_HELP: [(&str, &str); 8] = [
     ("before:2024-01-01", "modified before"),
     ("type:video", "a kind from the legend"),
     ("type:folder", "folders instead of files"),
+    ("is:unreadable", "folders that could not be read"),
 ];
 
 fn search_help(ui: &mut egui::Ui) {
@@ -88,6 +96,12 @@ pub struct DiskTreeApp {
     tree_gen: u32,
     name_edge: Pos2,
     elevated: bool,
+    /// The "could not be read without administrator rights" bar was closed
+    /// for this scan.
+    hide_gap: bool,
+    /// The program Explorer's "Scan with disktree" entry starts, if this user
+    /// has the entry.
+    explorer_menu: Option<String>,
     error: Option<String>,
 
     expanded: HashSet<u32>,
@@ -161,6 +175,8 @@ impl DiskTreeApp {
             tree_gen: 0,
             name_edge: Pos2::ZERO,
             elevated: win::is_elevated(),
+            hide_gap: false,
+            explorer_menu: win::explorer_menu(),
             error: None,
             expanded: HashSet::new(),
             rows: Vec::new(),
@@ -645,6 +661,7 @@ impl DiskTreeApp {
             Ok(()) => {
                 self.error = None;
                 self.notice = None;
+                self.hide_gap = false;
             }
             Err(why) => self.notice = Some((why.into(), true)),
         }
@@ -690,6 +707,66 @@ impl DiskTreeApp {
             if desc { o.reverse() } else { o }
         });
         self.rows_dirty = true;
+    }
+
+    /// Start again as administrator with the same target. Windows asks the
+    /// user (UAC); if they decline, this window keeps running.
+    fn run_as_admin(&mut self, ctx: &egui::Context) {
+        // Quoted per Windows rules, so `C:\` and paths with spaces reach the
+        // new process unchanged.
+        if win::relaunch_as_admin(&[&self.target]) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.error = Some("Administrator restart was cancelled; still running without admin rights.".into());
+        }
+    }
+
+    /// List the folders that could not be read on the Search tab.
+    fn show_unreadable(&mut self) {
+        self.search.text = "is:unreadable".into();
+        self.side = SideTab::Search;
+        self.run_search();
+    }
+
+    /// Without admin rights some of the drive cannot be read. Say how much,
+    /// what it usually is, and how to read it, above the panes.
+    fn gap_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(t) = self.session.tree() else { return };
+        let (gap, errors) = (unscanned(t), t.stats.errors);
+        let used = t.stats.volume.as_ref().map(|v| v.used()).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(icons::icon(icons::SHIELD, 14.0, pal().warn, ""));
+            ui.label(
+                RichText::new(format!(
+                    "{} ({:.1}% of used space) could not be read without administrator rights.",
+                    bytes(gap),
+                    percent(gap, used)
+                ))
+                .color(pal().warn),
+            )
+            .on_hover_text(UNSCANNED_HELP);
+            ui.label(RichText::new("Mostly Windows' own data: restore points, the file table, other users' files.").color(pal().text_dim));
+            if ui.button(icon_text(icons::SHIELD, "Run as administrator")).on_hover_text("Restart and read the whole drive. Windows will ask you to approve (UAC).").clicked() {
+                self.run_as_admin(ui.ctx());
+            }
+            if errors > 0
+                && ui
+                    .button(format!("Show {} unreadable folder{}", count(errors), if errors == 1 { "" } else { "s" }))
+                    .on_hover_text("List them on the Search tab (is:unreadable).")
+                    .clicked()
+            {
+                self.show_unreadable();
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(icons::icon(icons::CLOSE, 11.0, pal().text_dim, "x")).frame(false))
+                    .on_hover_text("Hide until the next scan")
+                    .clicked()
+                {
+                    self.hide_gap = true;
+                }
+            });
+        });
     }
 
     /// Run what is typed in the search box.
@@ -854,6 +931,26 @@ impl DiskTreeApp {
                     ui.checkbox(&mut self.quick_walk, "Quick walk (skip alternate data streams)").on_hover_text(
                         "When walking folders, don't ask each file for its streams.\nAbout 3x faster on a system drive, but alternate data streams\nare not counted. Network drives always skip them.",
                     );
+                    ui.separator();
+                    ui.label(RichText::new("Explorer").font(FontId::new(13.0, icons::semibold())));
+                    let mut on = self.explorer_menu.is_some();
+                    let other = self.explorer_menu.as_deref().filter(|p| {
+                        std::env::current_exe().map(|e| !e.to_string_lossy().eq_ignore_ascii_case(p)).unwrap_or(false)
+                    });
+                    let mut hover = String::from(
+                        "Adds \"Scan with disktree\" when you right-click a folder, a drive,\nor the empty space inside a folder. Only for your user account;\nno administrator rights needed. Untick to remove it again.\n\nOn Windows 11 it is under \"Show more options\" (Shift+F10).",
+                    );
+                    if let Some(p) = other {
+                        hover.push_str(&format!("\n\nNow it starts {p}.\nUntick and tick again to use this copy."));
+                    }
+                    if ui.checkbox(&mut on, "\"Scan with disktree\" in the right-click menu").on_hover_text(hover).changed() {
+                        self.notice = Some(match win::set_explorer_menu(on) {
+                            Ok(()) if on => ("Added \"Scan with disktree\" to Explorer's right-click menu.".into(), false),
+                            Ok(()) => ("Removed \"Scan with disktree\" from Explorer's right-click menu.".into(), false),
+                            Err(e) => (format!("Explorer menu: {e}"), true),
+                        });
+                        self.explorer_menu = win::explorer_menu();
+                    }
                 });
                 if self.elevated {
                     pill(ui, icons::SHIELD, "Administrator", pal().accent)
@@ -865,13 +962,7 @@ impl DiskTreeApp {
                     )
                     .clicked()
                 {
-                    // Quoted per Windows rules, so `C:\` and paths with spaces
-                    // reach the new process unchanged.
-                    if win::relaunch_as_admin(&[&self.target]) {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else {
-                        self.error = Some("Administrator restart was cancelled; still running without admin rights.".into());
-                    }
+                    self.run_as_admin(ui.ctx());
                 }
                 if self.session.tree().is_some()
                     && ui
@@ -886,6 +977,7 @@ impl DiskTreeApp {
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
+        let mut show_unreadable = false;
         ui.horizontal(|ui| {
             if let Some(r) = self.session.scanning() {
                 ui.spinner();
@@ -923,6 +1015,11 @@ impl DiskTreeApp {
                 ui.label("Pick a drive to scan. Scanning only reads; nothing is deleted unless you ask and confirm.");
                 return;
             };
+            // The caveat first, so a narrow window never cuts it off.
+            if let Some(n) = &t.stats.note {
+                ui.colored_label(pal().warn, n);
+                ui.separator();
+            }
             let root = t.node(t.root);
             ui.label(format!(
                 "{} via {} in {:.2} s · {} files · {} folders · {} ({} on disk)",
@@ -947,7 +1044,13 @@ impl DiskTreeApp {
             }
             if t.stats.errors > 0 {
                 ui.separator();
-                ui.label(format!("{} folders unreadable", count(t.stats.errors)));
+                if ui
+                    .link(format!("{} folders unreadable", count(t.stats.errors)))
+                    .on_hover_text("List them on the Search tab (is:unreadable).")
+                    .clicked()
+                {
+                    show_unreadable = true;
+                }
             }
             if t.stats.stream_errors > 0 {
                 ui.separator();
@@ -955,11 +1058,10 @@ impl DiskTreeApp {
                     "Their size on disk is the folder listing's figure, which leaves out alternate data streams.",
                 );
             }
-            if let Some(n) = &t.stats.note {
-                ui.separator();
-                ui.colored_label(pal().warn, n);
-            }
         });
+        if show_unreadable {
+            self.show_unreadable();
+        }
     }
 
     /// The start screen: one card per drive, local first, then network.
@@ -1257,8 +1359,10 @@ impl DiskTreeApp {
                     }
                     if nd.has(flags::SYNTHETIC) {
                         name = name.italics().color(pal().warn);
+                        ui.label(name).on_hover_text(UNSCANNED_HELP);
+                    } else {
+                        ui.label(name);
                     }
-                    ui.label(name);
                     if nd.has(flags::REPARSE) && nd.is_dir() {
                         tag(ui, "link, not followed", pal().text_dim);
                     }
@@ -2167,6 +2271,17 @@ impl eframe::App for DiskTreeApp {
             self.status(ui);
             ui.add_space(2.0);
         });
+        let gap = !self.elevated
+            && !self.hide_gap
+            && self.session.scanning().is_none()
+            && self.session.tree().is_some_and(|t| unscanned(t) > 0);
+        if gap {
+            egui::Panel::top("gap").show(ui, |ui| {
+                ui.add_space(3.0);
+                self.gap_bar(ui);
+                ui.add_space(3.0);
+            });
+        }
         if self.session.tree().is_none() {
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.session.scanning().is_some() {
