@@ -171,16 +171,31 @@ mod after_a_windows_command {
     fn an_answer_after_a_rescan_is_dropped() {
         let other = tempfile::tempdir().unwrap();
         fs::write(other.path().join("x.bin"), vec![1u8; 10]).unwrap();
-        let (_d, mut s) = setup(|_| {
-            std::thread::sleep(Duration::from_millis(200));
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The watcher's answer is held back until the rescan has finished,
+        // so it is certain to arrive late.
+        let (release, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (r2, a2) = (release.clone(), answered.clone());
+        let (_d, mut s) = setup(move |_| {
+            while !r2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            a2.store(true, Ordering::SeqCst);
             Probe::Missing
         });
         s.watch_after_command(node(&s, "small"), "delete");
         s.scan(req(other.path().to_str().unwrap())).unwrap();
-        until(&mut s, |_, e| e.contains(&Event::Scanned));
+        let mut ev = until(&mut s, |_, e| e.contains(&Event::Scanned));
+        assert!(!answered.load(Ordering::SeqCst), "the watcher answered before the rescan ended");
         let files_now = files(&s);
-        std::thread::sleep(Duration::from_millis(400));
-        let ev = until(&mut s, |s, _| !s.is_watching());
+        release.store(true, Ordering::SeqCst);
+        while !answered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..5 {
+            ev.extend(s.poll());
+        }
         assert!(!ev.contains(&Event::Removed), "{ev:?}");
         assert_eq!(files(&s), files_now);
     }

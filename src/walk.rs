@@ -171,12 +171,14 @@ pub fn stream_alloc(path: &str) -> Result<StreamAlloc, String> {
 
 /// List one directory. `path` must be a full path.
 pub fn list_dir(path: &str) -> Result<Vec<RawEntry>, String> {
-    list_dir_streams(path).map(|(e, _)| e)
+    list_dir_streams(path).map(|(e, _, _)| e)
 }
 
 /// List one directory and, from the same handle, the allocation of the
-/// folder's own named streams (`None` when that query failed).
-pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>), String> {
+/// folder's own named streams (`None` when that query failed). The flag is
+/// true when the listing broke off part way (a share dropped, say): the
+/// entries are the ones read before that.
+pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>, bool), String> {
     let mut p = path.to_string();
     if !p.starts_with("\\\\") {
         p = format!("\\\\?\\{p}");
@@ -200,6 +202,7 @@ pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>), Stri
     let mut buf = vec![0u8; 256 * 1024];
     let mut out = Vec::new();
     let mut first = true;
+    let mut partial = false;
     loop {
         let class = if first { FileIdBothDirectoryRestartInfo } else { FileIdBothDirectoryInfo };
         first = false;
@@ -211,11 +214,12 @@ pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>), Stri
                 if out.is_empty() {
                     return Err(e.to_string());
                 }
+                partial = true;
                 break;
             }
         }
     }
-    Ok((out, own))
+    Ok((out, own, partial))
 }
 
 /// State the parallel walkers share.
@@ -267,7 +271,9 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
             return;
         }
         let (mut entries, error, own) = match list_dir_streams(&path) {
-            Ok((e, own)) => (e, false, own),
+            // A listing cut short keeps what it read, and the folder is
+            // marked unreadable so the missing part is not silently lost.
+            Ok((e, own, partial)) => (e, partial, own),
             Err(_) => (Vec::new(), true, Some(0)),
         };
         let own = if streams { own } else { Some(0) };

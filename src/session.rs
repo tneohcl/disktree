@@ -20,6 +20,31 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// Why the item at `n`'s path no longer looks like the one scanned, if it
+/// does not: it is gone, a file became a folder (or back), or a folder on
+/// the way to it became a link (junction) since the scan. A path cannot prove
+/// it is the same item, but this keeps a delete from following a junction
+/// put in place of a folder.
+pub fn changed_since_scan(t: &Tree, n: u32) -> Option<&'static str> {
+    use std::os::windows::fs::MetadataExt;
+    const FA_REPARSE: u32 = 0x400;
+    for a in t.ancestry(n).into_iter().filter(|&a| a != t.root) {
+        let nd = t.node(a);
+        let md = match std::fs::symlink_metadata(t.path(a)) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some("it is no longer where the scan found it; rescan"),
+            Err(_) => return Some("it could not be checked on disk; rescan"),
+        };
+        if md.file_attributes() & FA_REPARSE != 0 && !nd.has(flags::REPARSE) {
+            return Some("a folder on its path became a link since the scan; rescan");
+        }
+        if a == n && (md.file_attributes() & 0x10 != 0) != nd.is_dir() {
+            return Some("it changed on disk since the scan; rescan");
+        }
+    }
+    None
+}
+
 /// What a check of a path on disk found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
@@ -203,8 +228,8 @@ impl Session {
             Some("wait for the current scan or delete to finish")
         } else if n == t.root {
             Some("it is the scanned drive or folder itself")
-        } else if nd.has(flags::SYNTHETIC) {
-            Some("it is not a real file or folder")
+        } else if t.is_synthetic(n) {
+            Some("it is not a real file or folder, or its real place on disk is unknown")
         } else if nd.has(flags::DELETED) {
             Some("it is already deleted")
         } else if self.kinds.get(n as usize) == Some(&Kind::System) {
@@ -219,7 +244,11 @@ impl Session {
         if let Some(why) = self.delete_blocked(n) {
             return Err(why);
         }
-        let path = self.tree.as_ref().ok_or("nothing is scanned")?.path(n);
+        let t = self.tree.as_ref().ok_or("nothing is scanned")?;
+        if let Some(why) = changed_since_scan(t, n) {
+            return Err(why);
+        }
+        let path = t.path(n);
         let (tx, rx) = bounded(1);
         let (del, p2, wake) = (self.disk.delete.clone(), path.clone(), self.wake.clone());
         let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {

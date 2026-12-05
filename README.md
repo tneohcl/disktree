@@ -19,11 +19,13 @@ Point it at a drive and see within seconds what takes up the space.
   | `*.mov`, `render`, `shot_??.exr` | name (a plain word matches anywhere in the name) |
   | `*.mov;*.mp4` | either pattern |
   | `\cache\` | anywhere in the full path (`/` works too) |
-  | `>1GB`, `<500MB` | size on disk (KB = 1024 bytes, like Explorer) |
+  | `>1GB`, `<500MB`, `>=1GB` | size on disk (KB = 1024 bytes, like Explorer); `>` is strictly larger, `>=` includes the size. A hard link's second name counts at its full size |
   | `after:2025-06-01`, `before:2024-01-01` | modified on or after / before that day (local time) |
-  | `type:video`, `type:aimodels` | a kind from the legend |
+  | `type:video`, `type:video;audio` | a kind from the legend; `;` inside one term means either |
   | `type:folder` | folders instead of files; a folder inside another found folder is not counted twice |
   | `is:unreadable` | folders that could not be read (no permission); also the "N folders unreadable" link in the status bar |
+
+  Terms are combined with AND: `>20GB >1GB` finds files over 20 GB.
 
 - **Save as CSV:** the toolbar button saves every file and folder of the scan; the one on the Search tab saves just the results. Columns: Path, Type, Size, On disk (bytes), Files, Folders, Modified (local). UTF-8 with a byte-order mark, so Excel shows non-English names. The file is written on the window's thread: about 1 s per million rows on a local SSD.
 - **Remembers its layout:** window place and size (or maximized), the map and side-pane shares, the sort column and order, the map's Size / On disk choice and the side tab are kept in `%APPDATA%\disktree\layout.txt` (plain text; delete it to start fresh). A window saved on a monitor that is no longer there opens at the default place.

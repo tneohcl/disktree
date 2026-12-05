@@ -280,7 +280,34 @@ impl Tree {
             }
             cur = a.parent;
         }
+        // The newest date of each ancestor may have left with `n`.
+        let mut cur = parent;
+        while cur != NONE {
+            let newest = self.children(cur).iter().map(|&c| self.nodes[c as usize].t_mtime).fold(self.nodes[cur as usize].mtime, u64::max);
+            self.nodes[cur as usize].t_mtime = newest;
+            if cur == self.root {
+                break;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
         true
+    }
+
+    /// Whether `i` is made up by the scanner or lies inside something made
+    /// up (the `[orphaned]` folder): its path is not a real place, so
+    /// nothing may be done to it on disk.
+    pub fn is_synthetic(&self, i: u32) -> bool {
+        let mut cur = i;
+        while cur != NONE && (cur as usize) < self.nodes.len() {
+            if self.nodes[cur as usize].has(flags::SYNTHETIC) {
+                return true;
+            }
+            if cur == self.root {
+                break;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        false
     }
 
     pub fn ext_name(&self, i: u32) -> &str {

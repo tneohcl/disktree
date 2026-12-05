@@ -13,8 +13,8 @@
 //! is:unreadable      folders that could not be listed (no permission)
 //! ```
 //!
-//! Terms are combined with AND. Matching ignores case. Without `type:folder`
-//! only files are found.
+//! Terms are combined with AND (`type:video;audio` inside one term is OR).
+//! Matching ignores case. Without `type:folder` only files are found.
 
 use crate::kind::{Kind, kind_of};
 use crate::model::{NONE, Tree, flags};
@@ -31,12 +31,14 @@ struct Pattern {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Query {
     patterns: Vec<Pattern>,
+    /// Inclusive size bounds (`>1GB` is stored as 1 GiB + 1).
     min: Option<u64>,
     max: Option<u64>,
     /// FILETIME bounds (100 ns since 1601, UTC).
     after: Option<u64>,
     before: Option<u64>,
-    kinds: Vec<Kind>,
+    /// One group per `type:` term; a file must be in every group.
+    kinds: Vec<Vec<Kind>>,
     folders: bool,
     /// Only folders that could not be listed.
     unreadable: bool,
@@ -65,21 +67,36 @@ impl Query {
         let mut q = Query::default();
         for tok in text.split_whitespace() {
             let lower = tok.to_lowercase();
-            if let Some(rest) = lower.strip_prefix(">=").or_else(|| lower.strip_prefix('>')) {
-                q.min = Some(parse_size(rest)?);
-            } else if let Some(rest) = lower.strip_prefix("<=").or_else(|| lower.strip_prefix('<')) {
-                q.max = Some(parse_size(rest)?);
+            // Repeated bounds narrow each other: `>20GB >1GB` is `>20GB`.
+            if let Some(rest) = lower.strip_prefix(">=") {
+                let v = parse_size(rest)?;
+                q.min = Some(q.min.map_or(v, |m| m.max(v)));
+            } else if let Some(rest) = lower.strip_prefix('>') {
+                let v = parse_size(rest)?.saturating_add(1);
+                q.min = Some(q.min.map_or(v, |m| m.max(v)));
+            } else if let Some(rest) = lower.strip_prefix("<=") {
+                let v = parse_size(rest)?;
+                q.max = Some(q.max.map_or(v, |m| m.min(v)));
+            } else if let Some(rest) = lower.strip_prefix('<') {
+                let v = parse_size(rest)?.checked_sub(1).ok_or("Nothing is smaller than 0 bytes.")?;
+                q.max = Some(q.max.map_or(v, |m| m.min(v)));
             } else if let Some(rest) = lower.strip_prefix("after:") {
-                q.after = Some(parse_day(rest, day)?);
+                let v = parse_day(rest, day)?;
+                q.after = Some(q.after.map_or(v, |a| a.max(v)));
             } else if let Some(rest) = lower.strip_prefix("before:") {
-                q.before = Some(parse_day(rest, day)?);
+                let v = parse_day(rest, day)?;
+                q.before = Some(q.before.map_or(v, |b| b.min(v)));
             } else if let Some(rest) = lower.strip_prefix("type:") {
+                let mut group = Vec::new();
                 for name in rest.split([',', ';']).filter(|s| !s.is_empty()) {
                     if matches!(name, "folder" | "folders" | "dir" | "dirs") {
                         q.folders = true;
                     } else {
-                        q.kinds.push(parse_kind(name)?);
+                        group.push(parse_kind(name)?);
                     }
+                }
+                if !group.is_empty() {
+                    q.kinds.push(group);
                 }
             } else if let Some(rest) = lower.strip_prefix("is:") {
                 if !matches!(rest, "unreadable" | "error" | "denied") {
@@ -88,11 +105,13 @@ impl Query {
                 q.unreadable = true;
                 q.folders = true;
             } else {
-                let alts: Vec<Vec<char>> = lower
+                // Lowered one character at a time, the same way as the
+                // names it is compared with.
+                let alts: Vec<Vec<char>> = tok
                     .split(';')
                     .filter(|s| !s.is_empty())
                     .map(|s| {
-                        let mut p: Vec<char> = s.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+                        let mut p: Vec<char> = s.chars().map(|c| if c == '/' { '\\' } else { self::lower(c) }).collect();
                         // A plain word matches anywhere in the name.
                         if !p.contains(&'*') && !p.contains(&'?') {
                             p.insert(0, '*');
@@ -127,7 +146,8 @@ impl Query {
         if self.unreadable && !nd.has(flags::ERROR) {
             return false;
         }
-        if self.min.is_some_and(|m| nd.t_alloc < m) || self.max.is_some_and(|m| nd.t_alloc > m) {
+        let alloc = size_of(nd);
+        if self.min.is_some_and(|m| alloc < m) || self.max.is_some_and(|m| alloc > m) {
             return false;
         }
         let mtime = if nd.is_dir() { nd.t_mtime } else { nd.mtime };
@@ -136,7 +156,7 @@ impl Query {
         }
         if !self.kinds.is_empty() {
             let k = kinds.get(n as usize).copied().unwrap_or_else(|| kind_of(&t.exts[nd.ext as usize]));
-            if !self.kinds.contains(&k) {
+            if !self.kinds.iter().all(|g| g.contains(&k)) {
                 return false;
             }
         }
@@ -151,7 +171,7 @@ impl Query {
     /// Every match in `t`, largest on disk first.
     pub fn run(&self, t: &Tree, kinds: &[Kind]) -> Found {
         let mut items: Vec<u32> = (0..t.nodes.len() as u32).into_par_iter().filter(|&n| self.matches(t, kinds, n)).collect();
-        items.par_sort_unstable_by(|&a, &b| t.node(b).t_alloc.cmp(&t.node(a).t_alloc).then(a.cmp(&b)));
+        items.par_sort_unstable_by(|&a, &b| size_of(t.node(b)).cmp(&size_of(t.node(a))).then(a.cmp(&b)));
         let mut found = Found::default();
         if self.folders {
             // Count a folder only when no folder above it was found too.
@@ -183,6 +203,12 @@ impl Query {
         found.items = items;
         found
     }
+}
+
+/// Size on disk a search compares: a folder's total, a file's own bytes
+/// (a hard link's second name counts 0 in totals but is as big as the first).
+fn size_of(nd: &crate::model::Node) -> u64 {
+    if nd.is_dir() { nd.t_alloc } else { nd.alloc }
 }
 
 /// `1GB`, `1.5 tb`, `500m`, `100` (bytes).

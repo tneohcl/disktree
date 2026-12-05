@@ -462,7 +462,7 @@ impl DiskTreeApp {
             let t = self.session.tree().unwrap();
             let nd = t.node(n);
             let has_kids = nd.is_dir() && !t.children(n).is_empty();
-            let (root, parent, synth) = (t.root, nd.parent, nd.has(flags::SYNTHETIC));
+            let (root, parent, synth) = (t.root, nd.parent, t.is_synthetic(n));
             if k(M::NONE, Key::ArrowRight) {
                 if has_kids && !self.expanded.contains(&n) {
                     self.expanded.insert(n);
@@ -631,12 +631,15 @@ impl DiskTreeApp {
         while gone(self.focus) {
             self.focus = t.node(self.focus).parent;
         }
-        self.largest = t.largest_files(1000, self.weight == Weight::Alloc);
+        self.largest = t.largest_files(1000, true);
         self.types = t.ext_summary();
         self.picked = None;
         self.tiles_key.0 = NONE;
         self.rows_dirty = true;
         self.rerun_search();
+        // Totals changed (and a hard link's other name may have taken over
+        // its bytes): keep the tree in the chosen order.
+        self.apply_sort();
     }
 
     /// Open the Windows right-click menu for `n` at the pointer.
@@ -644,7 +647,7 @@ impl DiskTreeApp {
         let Some(t) = self.session.tree() else { return };
         let nd = t.node(n);
         let Some(hwnd) = self.hwnd else { return };
-        if nd.has(flags::SYNTHETIC) || nd.has(flags::DELETED) {
+        if t.is_synthetic(n) || nd.has(flags::DELETED) {
             return;
         }
         let path = t.path(n);
@@ -700,7 +703,7 @@ impl DiskTreeApp {
             }
         }
         self.picked = None;
-        self.largest = tree.largest_files(1000, self.weight == Weight::Alloc);
+        self.largest = tree.largest_files(1000, true);
         self.types = tree.ext_summary();
         self.expanded.clear();
         self.expanded.insert(tree.root);
@@ -1219,7 +1222,7 @@ impl DiskTreeApp {
         let Some(t) = self.session.tree() else { return };
         let path = t.path(n);
         let is_dir = t.node(n).is_dir();
-        let synthetic = t.node(n).has(flags::SYNTHETIC);
+        let synthetic = t.is_synthetic(n);
         if ui.add_enabled(!synthetic, egui::Button::new("Show in Explorer")).clicked() {
             win::show_in_explorer(&path);
             ui.close();
@@ -1452,7 +1455,7 @@ impl DiskTreeApp {
                 }
                 if !native {
                 resp.context_menu(|ui| {
-                    let synthetic = nd.has(flags::SYNTHETIC);
+                    let synthetic = tree.is_synthetic(n);
                     if ui.add_enabled(!synthetic, egui::Button::new("Show in Explorer")).clicked() {
                         win::show_in_explorer(&tree.path(n));
                         ui.close();

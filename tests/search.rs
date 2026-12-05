@@ -112,9 +112,80 @@ fn bad_queries_say_why() {
 
 #[test]
 fn real_dates_use_local_midnight() {
-    let a = Query::parse("after:2025-06-01").unwrap();
-    let b = Query::parse("after:2025-06-02").unwrap();
-    assert_ne!(a, b);
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    // Back to local time by another route: it must read 00:00:00.000 on the
+    // day asked for (winter and summer time both).
+    for (y, m, d) in [(2025, 1, 15), (2025, 6, 1), (2024, 2, 29)] {
+        let ft = disktree::win::local_midnight(y, m, d).unwrap();
+        let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let (mut local, mut st) = (FILETIME::default(), SYSTEMTIME::default());
+        unsafe {
+            FileTimeToLocalFileTime(&utc, &mut local).unwrap();
+            FileTimeToSystemTime(&local, &mut st).unwrap();
+        }
+        assert_eq!(
+            (st.wYear as i32, st.wMonth as u32, st.wDay as u32, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds),
+            (y, m, d, 0, 0, 0, 0)
+        );
+    }
+    // And the query uses that value: a file one second before midnight is
+    // "before", one at midnight is "after".
+    let mid = disktree::win::local_midnight(2025, 6, 1).unwrap();
+    let mut b = TreeBuilder::new("X:\\");
+    b.add(0, "late.txt", file(1, mid - 10_000_000));
+    b.add(0, "on_time.txt", file(1, mid));
+    let t = b.finish(ScanStats::default());
+    let run = |s: &str| {
+        let f = Query::parse(s).unwrap().run(&t, &node_kinds(&t));
+        f.items.iter().map(|&n| t.name(n).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(run("after:2025-06-01"), ["on_time.txt"]);
+    assert_eq!(run("before:2025-06-01"), ["late.txt"]);
+}
+
+#[test]
+fn repeated_terms_narrow_and_strict_operators_are_strict() {
+    let t = tree();
+    assert_eq!(names(&t, ">20GB >1GB"), ["render_v001.MOV"], "the tighter bound wins, whatever the order");
+    assert_eq!(names(&t, ">1GB >20GB"), ["render_v001.MOV"]);
+    assert_eq!(names(&t, "<20GB <1GB *.mp4"), ["clip, \"final\".mp4"]);
+    assert_eq!(names(&t, "after:2025-01-01 after:2025-07-02"), ["clip, \"final\".mp4", "notes.txt"]);
+    assert!(names(&t, "type:video type:aimodels").is_empty(), "two type terms: both must hold");
+    assert_eq!(names(&t, "type:video;aimodels").len(), 4, "alternatives inside one term");
+    // Exactly 12 GiB: > excludes it, >= includes it.
+    assert_eq!(names(&t, ">12GB *.mov"), ["render_v001.MOV"]);
+    assert_eq!(names(&t, ">=12GB *.mov"), ["render_v001.MOV", "render_v002.mov"]);
+    assert_eq!(names(&t, "<12GB *.mov"), Vec::<String>::new());
+    assert_eq!(names(&t, "<=12GB *.mov"), ["render_v002.mov"]);
+    assert!(Query::parse_with("<0", &day).is_err());
+}
+
+#[test]
+fn a_hard_links_second_name_has_its_real_size_in_searches() {
+    use disktree::model::flags;
+    let mut b = TreeBuilder::new("X:\\");
+    let orig = b.add(0, "original", Entry::dir());
+    let cache = b.add(0, "cache", Entry::dir());
+    let first = b.add(orig, "big.bin", file(10 * GB, 0));
+    let second = b.add(cache, "big.bin", Entry { flags: flags::LINK_DUP, ..file(10 * GB, 0) });
+    b.add_link(7, first);
+    b.add_link(7, second);
+    let t = b.finish(ScanStats::default());
+    let dup = (0..t.nodes.len() as u32).find(|&n| t.node(n).has(flags::LINK_DUP)).expect("one name is the duplicate");
+    assert_eq!(t.node(dup).t_alloc, 0, "counted once in the totals");
+    assert_eq!(names(&t, ">1GB").len(), 2, "both names are 10 GB files");
+}
+
+#[test]
+fn names_match_their_own_spelling_whatever_the_letters() {
+    let mut b = TreeBuilder::new("X:\\");
+    b.add(0, "\u{130}stanbul.txt", file(1, 0)); // İ: lower case is two characters
+    b.add(0, "ÄRGER.txt", file(1, 0));
+    let t = b.finish(ScanStats::default());
+    assert_eq!(names(&t, "\u{130}stanbul.txt"), ["\u{130}stanbul.txt"]);
+    assert_eq!(names(&t, "ärger"), ["ÄRGER.txt"]);
 }
 
 #[test]

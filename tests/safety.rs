@@ -1,0 +1,117 @@
+//! Delete safety and tree state found by the 2026-12-05 review: items with
+//! a made-up path, scans that start inside a protected folder, items that
+//! changed on disk after the scan, extended network paths, and folder dates
+//! after a delete.
+
+use disktree::kind::{Kind, inside_system_folder, node_kinds};
+use disktree::model::{Entry, NONE, ScanStats, TreeBuilder, flags};
+use disktree::scan::ScanRequest;
+use disktree::session::{Disk, Event, Session, changed_since_scan};
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn file(size: u64, mtime: u64) -> Entry {
+    Entry { size, alloc: size, mtime, ..Default::default() }
+}
+
+#[test]
+fn nothing_inside_the_orphaned_folder_is_real() {
+    let mut b = TreeBuilder::new("C:\\");
+    let lost = b.add(NONE, "lost.txt", file(10, 0));
+    let real = b.add(0, "real.txt", file(10, 0));
+    let t = b.finish(ScanStats::default());
+    let od = t.node(lost).parent;
+    assert!(t.node(od).has(flags::SYNTHETIC) && !t.node(lost).has(flags::SYNTHETIC));
+    assert_eq!(t.path(lost), "C:\\[orphaned]\\lost.txt", "a made-up path");
+    assert!(t.is_synthetic(lost), "so the orphan counts as made up");
+    assert!(!t.is_synthetic(real));
+}
+
+#[test]
+fn a_scan_that_starts_inside_a_system_folder_keeps_it_protected() {
+    for root in ["C:\\System Volume Information", "C:\\$Extend\\$RmMetadata", "\\\\?\\D:\\$Recycle.Bin\\S-1-5"] {
+        assert!(inside_system_folder(root), "{root}");
+        let mut b = TreeBuilder::new(root);
+        let x = b.add(0, "data.bin", file(10, 0));
+        let t = b.finish(ScanStats::default());
+        assert_eq!(node_kinds(&t)[x as usize], Kind::System, "{root}");
+    }
+    for root in ["C:\\Users", "C:\\", "D:\\work\\$tmp", "\\\\server\\$share"] {
+        assert!(!inside_system_folder(root), "{root}");
+    }
+}
+
+#[test]
+fn extended_network_paths_are_remote() {
+    assert!(disktree::win::is_remote("\\\\?\\UNC\\server\\share\\x"));
+    assert!(disktree::win::is_remote("\\\\?\\unc\\server\\share"));
+    assert!(disktree::win::is_remote("\\\\server\\share"));
+    assert!(!disktree::win::is_remote("\\\\?\\C:\\Windows"));
+    assert!(!disktree::win::is_remote("\\\\.\\C:"));
+}
+
+#[test]
+fn a_delete_takes_its_date_out_of_the_folders_above() {
+    let mut b = TreeBuilder::new("X:\\");
+    let a = b.add(0, "a", Entry { mtime: 100, ..Entry::dir() });
+    b.add(a, "old.txt", file(1, 200));
+    let new = b.add(a, "new.txt", file(1, 900));
+    let mut t = b.finish(ScanStats::default());
+    assert_eq!(t.node(a).t_mtime, 900);
+    assert!(t.remove(new));
+    assert_eq!(t.node(a).t_mtime, 200, "the newest one left");
+    assert_eq!(t.node(t.root).t_mtime, 200);
+}
+
+fn scanned(root: &str) -> Session {
+    let mut s = Session::new(Disk::default(), || {});
+    s.scan(ScanRequest { path: root.to_string(), force_walk: true, skip_streams: true }).unwrap();
+    let t0 = Instant::now();
+    while !s.poll().contains(&Event::Scanned) {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s
+}
+
+fn node(s: &Session, name: &str) -> u32 {
+    let t = s.tree().unwrap();
+    (0..t.nodes.len() as u32).find(|&i| t.name(i) == name).unwrap()
+}
+
+#[test]
+fn a_delete_refuses_items_that_changed_since_the_scan() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("keep.txt"), b"precious").unwrap();
+    fs::write(d.path().join("swap"), b"was a file").unwrap();
+    fs::write(d.path().join("gone.txt"), b"x").unwrap();
+    let mut s = scanned(d.path().to_str().unwrap());
+    let t = s.tree().unwrap();
+    for n in [node(&s, "keep.txt"), node(&s, "swap"), node(&s, "gone.txt")] {
+        assert_eq!(changed_since_scan(t, n), None, "unchanged at first");
+    }
+
+    // A file became a folder; another file disappeared.
+    fs::remove_file(d.path().join("swap")).unwrap();
+    fs::create_dir(d.path().join("swap")).unwrap();
+    fs::remove_file(d.path().join("gone.txt")).unwrap();
+    // The folder was moved away and a junction to somewhere else put in
+    // its place: a delete by path would follow it.
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
+    fs::rename(&dir, d.path().join("work_moved")).unwrap();
+    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&dir).arg(&elsewhere).output().unwrap().status.success();
+    assert!(ok, "mklink /J (no admin needed)");
+
+    let t = s.tree().unwrap();
+    assert!(changed_since_scan(t, node(&s, "swap")).unwrap().contains("changed"));
+    assert!(changed_since_scan(t, node(&s, "gone.txt")).unwrap().contains("no longer"));
+    assert!(changed_since_scan(t, node(&s, "keep.txt")).unwrap().contains("link"));
+    let keep = node(&s, "keep.txt");
+    assert!(s.delete(keep, true).is_err(), "refused");
+    assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's", "the junction's target is untouched");
+}

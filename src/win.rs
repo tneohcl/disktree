@@ -134,9 +134,14 @@ fn volume_label(root: &str) -> String {
 }
 
 /// True for a UNC path (`\\server\share\...`) or a path on a mapped
-/// network drive.
+/// network drive, also in the extended forms `\\?\UNC\server\share` and
+/// `\\?\H:\`.
 pub fn is_remote(path: &str) -> bool {
-    if path.starts_with("\\\\") && !path.starts_with("\\\\?\\") && !path.starts_with("\\\\.\\") {
+    if path.len() >= 8 && path[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return true;
+    }
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if path.starts_with(r"\\") && !path.starts_with(r"\\.\") {
         return true;
     }
     let b = path.as_bytes();

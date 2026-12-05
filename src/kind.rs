@@ -93,7 +93,8 @@ const ROOT_SYSTEM_FILES: [&str; 4] = ["pagefile.sys", "hiberfil.sys", "swapfile.
 ///
 /// "System" is only given to files identified by place, never by extension:
 /// the paging/hibernation files and NTFS metadata (`$...`) at the root of a
-/// drive scan, and anything under `System Volume Information` or `$Extend`.
+/// drive scan, and anything under `System Volume Information` or `$Extend`,
+/// also when the scan starts inside one of them.
 pub fn node_kinds(t: &Tree) -> Vec<Kind> {
     let drive_root = t.name(t.root).ends_with(":\\");
     let mut kinds = vec![Kind::Other; t.nodes.len()];
@@ -101,7 +102,7 @@ pub fn node_kinds(t: &Tree) -> Vec<Kind> {
     if ext_kind.is_empty() {
         ext_kind.push(Kind::Other);
     }
-    let mut stack: Vec<(u32, bool)> = vec![(t.root, false)];
+    let mut stack: Vec<(u32, bool)> = vec![(t.root, inside_system_folder(t.name(t.root)))];
     while let Some((i, sys)) = stack.pop() {
         let nd = t.node(i);
         let name = t.name(i);
@@ -126,4 +127,16 @@ pub fn node_kinds(t: &Tree) -> Vec<Kind> {
         }
     }
     kinds
+}
+
+/// Whether a scanned folder path lies inside a drive's own system area
+/// (`C:\System Volume Information\...`, `C:\$Extend\...`, `C:\$Recycle.Bin\...`).
+pub fn inside_system_folder(path: &str) -> bool {
+    let p = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let b = p.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let first = p[3..].split('\\').next().unwrap_or("");
+    !first.is_empty() && (first.starts_with('$') || first.eq_ignore_ascii_case("System Volume Information"))
 }
