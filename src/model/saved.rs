@@ -276,17 +276,29 @@ fn plain_name(s: &str) -> bool {
 }
 
 /// A scanned folder as the scanner names it: `C:\`, `C:\a\b` or
-/// `\\server\share\a` (a trailing `\` allowed), each part a [`plain_name`].
+/// `\\server\share\a`, also in the `\\?\C:\a` and `\\?\UNC\server\share`
+/// forms (a trailing `\` allowed), each part a [`plain_name`].
 fn root_name(s: &str) -> bool {
-    let s = if s.len() > 3 { s.strip_suffix('\\').unwrap_or(s) } else { s };
+    let (s, unc) = match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(r), _) => (r, true),
+        (None, Some(r)) => (r, false),
+        (None, None) => match s.strip_prefix(r"\\") {
+            Some(r) => (r, true),
+            None => (s, false),
+        },
+    };
+    let (s, slash) = match s.strip_suffix('\\') {
+        Some(r) => (r, true),
+        None => (s, false),
+    };
     let b = s.as_bytes();
-    let rest = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-        if s.len() == 3 {
-            return true;
+    let rest = if unc {
+        s
+    } else if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (s.len() == 2 || b[2] == b'\\') {
+        if s.len() == 2 {
+            return slash; // `C:\`, not `C:`
         }
         &s[3..]
-    } else if let Some(r) = s.strip_prefix("\\\\") {
-        r
     } else {
         return false;
     };
@@ -465,10 +477,10 @@ mod tests {
 
     #[test]
     fn the_root_must_be_a_full_path() {
-        for good in [r"C:\", r"C:\a\b", r"C:\a\", r"\\srv\share", r"\\srv\share\x"] {
+        for good in [r"C:\", r"C:\a\b", r"C:\a\", r"\\srv\share", r"\\srv\share\x", r"\\?\D:\folder", r"\\?\D:\", r"\\?\UNC\srv\share\x"] {
             assert!(root_name(good), "{good}");
         }
-        for bad in ["", "a", "C:", "C:a", r"C:\..\x", r"C:\a\\b", r"\\srv\..", "/x"] {
+        for bad in ["", "a", "C:", "C:a", r"C:\\", r"C:\..\x", r"C:\a\\b", r"\\srv\..", "/x", r"\\?\..\x"] {
             assert!(!root_name(bad), "{bad}");
         }
     }

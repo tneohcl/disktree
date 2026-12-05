@@ -50,24 +50,54 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
 }
 
 /// More checks for an item of a scan opened from a file, which may have
-/// been edited to say anything: every folder on the way must be a plain
-/// folder on disk (never a link, whatever the file says), and every name in
-/// the path one Windows reads as itself (no trailing dot or space, no
-/// device name like `NUL`), so the path cannot lead somewhere else.
+/// been edited to say anything. The item's path must be exactly Windows'
+/// own final path for it: no link anywhere on the way (the scanned folder
+/// included, whatever the file says), no short `~1` name, no doubled `\`,
+/// no name Windows reads as another (trailing dot or space, device names).
+/// So the path is the item the tree describes, by its real name, and the
+/// system-file check (which goes by names) sees what a fresh scan sees.
+/// Links themselves are not deleted from a saved scan.
 pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
     use std::os::windows::fs::MetadataExt;
+    const RESCAN: &str = "its path on disk is not exactly the one saved (a link, short name or another spelling); rescan to delete it";
     let path = t.path(n);
-    let rest = path.strip_prefix("\\\\").or_else(|| path.get(3..)).unwrap_or("");
-    if !rest.split('\\').filter(|p| !p.is_empty()).all(windows_name) {
+    let want = verbatim(&path);
+    let rest = want.strip_prefix(r"\\?\UNC\").or_else(|| want.strip_prefix(r"\\?\").and_then(|r| r.get(3..))).unwrap_or("");
+    if !rest.split('\\').all(windows_name) {
         return Some("a name in its path is one Windows reads differently; rescan to delete it");
     }
-    for a in t.ancestry(n).into_iter().filter(|&a| a != n && a != t.root) {
-        match std::fs::symlink_metadata(t.path(a)) {
-            Ok(md) if md.is_dir() && md.file_attributes() & 0x400 == 0 => {}
-            _ => return Some("a folder on its path is not a plain folder on disk; rescan to delete it"),
-        }
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_attributes() & 0x400 != 0 => return Some("it is a link; rescan to delete it"),
+        Ok(_) => {}
+        Err(_) => return Some(RESCAN),
+    }
+    let Ok(real) = std::fs::canonicalize(&path) else { return Some(RESCAN) };
+    let real = real.to_string_lossy().to_string();
+    // A mapped drive's final path is its share's.
+    let want = match (want.strip_prefix(r"\\?\"), real.starts_with(r"\\?\UNC\")) {
+        (Some(p), true) if p.as_bytes().get(1) == Some(&b':') => match crate::win::unc_of(&p[..3]) {
+            Some(unc) => format!(r"\\?\UNC\{}{}", unc.trim_start_matches('\\'), &p[2..]),
+            None => want,
+        },
+        _ => want,
+    };
+    // NTFS names are case-insensitive: a path typed in another case is
+    // the same item.
+    if real.trim_end_matches('\\').to_lowercase() != want.trim_end_matches('\\').to_lowercase() {
+        return Some(RESCAN);
     }
     None
+}
+
+/// `path` in the `\\?\` form Windows gives final paths in.
+fn verbatim(path: &str) -> String {
+    if path.starts_with(r"\\?\") {
+        path.to_string()
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        format!(r"\\?\{path}")
+    }
 }
 
 /// A name Windows takes as it is: no trailing dot or space, no wildcard or

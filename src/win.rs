@@ -163,7 +163,7 @@ pub fn stream_drives(removable: bool, done: impl Fn() + Send + Sync + 'static) -
 }
 
 /// The `\\server\share` a mapped drive letter points at.
-fn unc_of(root: &str) -> Option<String> {
+pub fn unc_of(root: &str) -> Option<String> {
     use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     let local = wide(&root[..2]);
     let mut buf = [0u16; 512];

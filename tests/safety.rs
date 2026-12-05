@@ -274,7 +274,7 @@ fn an_edited_saved_scan_cannot_go_through_a_junction() {
     let link = Entry { flags: flags::REPARSE, ..Entry::dir() };
     let mut s = opened(&root, &[(0, "j", link), (1, "keep.txt", Entry::file(14, 4096))]);
     let keep = node(&s, "keep.txt");
-    assert!(s.action_blocked(keep).unwrap().contains("not a plain folder"));
+    assert!(s.action_blocked(keep).unwrap().contains("not exactly"));
     assert!(s.delete(keep, true).is_err());
     assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
 }
@@ -295,4 +295,52 @@ fn a_saved_scan_of_ordinary_folders_still_deletes() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!d.path().join("sub").join("old.tmp").exists());
+}
+
+#[test]
+fn an_edited_saved_scan_cannot_go_through_a_junction_in_the_scanned_folders_path() {
+    // Like "C:\Users\All Users\Microsoft" (a junction to C:\ProgramData):
+    // the scanned folder is a junction, or has one in its path, and the
+    // file says whatever it likes about it.
+    let d = tempfile::tempdir().unwrap();
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
+    let link = d.path().join("alias");
+    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&elsewhere).output().unwrap().status.success();
+    assert!(ok);
+    fs::create_dir(elsewhere.join("inner")).unwrap();
+    fs::write(elsewhere.join("inner").join("keep.txt"), b"someone else's").unwrap();
+    for (root, link_flag) in [(link.clone(), true), (link.clone(), false), (link.join("inner"), false), (link.join("inner"), true)] {
+        let mut b = TreeBuilder::new(root.to_str().unwrap());
+        b.add(0, "keep.txt", Entry::file(14, 4096));
+        let mut s = Session::new(Disk::default(), || {});
+        s.open_saved(b.finish(ScanStats::default()), link_flag).unwrap();
+        let keep = node(&s, "keep.txt");
+        assert!(s.action_blocked(keep).is_some(), "{} {link_flag}", root.display());
+        assert!(s.delete(keep, true).is_err());
+    }
+    assert!(elsewhere.join("keep.txt").exists() && elsewhere.join("inner").join("keep.txt").exists());
+}
+
+#[test]
+fn an_edited_saved_scan_cannot_use_a_short_name() {
+    // "SYSTEM~1" for "System Volume Information": the system-file check
+    // goes by names, so a short name must not stand in for the real one.
+    let d = tempfile::tempdir().unwrap();
+    let long = d.path().join("A rather long folder name");
+    fs::create_dir(&long).unwrap();
+    fs::write(long.join("keep.txt"), b"precious").unwrap();
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("cmd").raw_arg(format!("/c for %I in (\"{}\") do @echo %~snxI", long.display())).output().unwrap();
+    let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if short.is_empty() || short.eq_ignore_ascii_case("A rather long folder name") {
+        eprintln!("no short names on this volume; skipped");
+        return;
+    }
+    let mut s = opened(d.path(), &[(0, &short, Entry::dir()), (1, "keep.txt", Entry::file(8, 4096))]);
+    let keep = node(&s, "keep.txt");
+    assert!(s.action_blocked(keep).unwrap().contains("not exactly"), "{short}");
+    assert!(s.delete(keep, true).is_err());
+    assert!(long.join("keep.txt").exists());
 }

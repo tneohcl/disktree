@@ -1122,12 +1122,11 @@ impl DiskTreeApp {
         let ctx = self.ctx.clone();
         let target = file.clone();
         let _ = std::thread::Builder::new().name("save".into()).spawn(move || {
-            // A name of our own (process and time), created new, so no
-            // other file is ever overwritten or removed by mistake.
+            // A short name of our own (process and time) in the same
+            // folder, created new, so no other file is ever overwritten or
+            // removed by mistake, and a long file name still fits.
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let mut part = target.clone().into_os_string();
-            part.push(format!(".{}-{stamp}.part", std::process::id()));
-            let part = PathBuf::from(part);
+            let part = target.with_file_name(format!("~disktree-{}-{stamp}.part", std::process::id()));
             let r = match std::fs::OpenOptions::new().write(true).create_new(true).open(&part) {
                 Ok(mut f) => {
                     let r = std::io::Write::write_all(&mut f, &buf).and_then(|()| f.sync_all());
@@ -2616,18 +2615,22 @@ fn to_rect(r: TRect) -> Rect {
 fn tail_fit(ui: &egui::Ui, path: &str) -> String {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let room = ui.available_width();
-    let fits = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x) <= room;
+    // No cell is a thousand characters wide: longer text is never laid out
+    // whole (a path can be 32,767 characters).
+    let fits = |s: &str| s.len() < 1000 && ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x) <= room;
     if fits(path) {
         return path.to_string();
     }
-    let parts: Vec<&str> = path.split('\\').collect();
-    for skip in 1..parts.len() {
-        let s = format!("\u{2026}\\{}", parts[skip..].join("\\"));
-        if fits(&s) {
-            return s;
+    // Add folders from the end while they fit: a few layouts, however deep.
+    let mut out = format!("\u{2026}\\{}", path.rsplit('\\').next().unwrap_or(""));
+    for part in path.rsplit('\\').skip(1) {
+        let s = format!("\u{2026}\\{part}\\{}", &out[out.char_indices().nth(2).map_or(out.len(), |(i, _)| i)..]);
+        if !fits(&s) {
+            break;
         }
+        out = s;
     }
-    format!("\u{2026}\\{}", parts.last().unwrap_or(&""))
+    out
 }
 
 fn right(ui: &mut egui::Ui, s: &str) {
