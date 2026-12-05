@@ -45,6 +45,7 @@ Point it at a drive and see within seconds what takes up the space.
 | Enter | Zoom the treemap into the folder (a file: its folder) |
 | Backspace, Alt+Up | Zoom the treemap out one level |
 | Delete / Shift+Delete | Recycle Bin / permanent, after confirming |
+| Ctrl+click (tree, Largest files, Search) | Mark or unmark items; Delete / Shift+Delete then asks once for all of them, Esc unmarks. They are deleted one after another, each checked again just before (protected or changed items are skipped and named); the batch stops at the first error or a cancelled Windows dialog |
 | Shift+F10 | Windows menu for the selection |
 | Ctrl+C / Ctrl+E | Copy path / show in Explorer |
 | Ctrl+F | Search |

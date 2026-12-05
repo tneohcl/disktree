@@ -293,3 +293,71 @@ mod stop {
         assert_eq!(ev, vec![Event::Notice("Scan stopped.".into(), false)]);
     }
 }
+
+mod batch {
+    use super::*;
+
+    fn wide_fixture() -> tempfile::TempDir {
+        let d = fixture();
+        fs::write(d.path().join("a.tmp"), vec![1u8; 10_000]).unwrap();
+        fs::write(d.path().join("b.tmp"), vec![1u8; 10_000]).unwrap();
+        d
+    }
+
+    #[test]
+    fn several_items_go_one_after_another_with_one_summary() {
+        let d = wide_fixture();
+        let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+        let before = files(&s);
+        // big/one.bin is inside big: big takes it.
+        let items = [node(&s, "a.tmp"), node(&s, "big"), node(&s, "one.bin"), node(&s, "b.tmp")];
+        s.delete_many(&items, true).unwrap();
+        assert!(s.is_busy());
+        let ev = until(&mut s, |s, _| !s.is_busy());
+        assert!(!d.path().join("a.tmp").exists() && !d.path().join("big").exists() && !d.path().join("b.tmp").exists());
+        assert!(d.path().join("small").exists());
+        assert_eq!(files(&s), before - 3, "a.tmp, b.tmp and big's one file");
+        let n = notices(&ev);
+        assert_eq!(n.len(), 1, "one summary: {n:?}");
+        assert!(n[0].starts_with("Deleted: 3 items"), "{n:?}");
+    }
+
+    #[test]
+    fn an_item_changed_since_the_scan_is_skipped_and_named() {
+        let d = wide_fixture();
+        let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+        fs::remove_file(d.path().join("b.tmp")).unwrap();
+        s.delete_many(&[node(&s, "a.tmp"), node(&s, "b.tmp")], true).unwrap();
+        let ev = until(&mut s, |s, _| !s.is_busy());
+        let n = notices(&ev);
+        assert!(n[0].starts_with("Deleted: 1 item") && n[0].contains("Skipped 1: b.tmp"), "{n:?}");
+        assert!(!d.path().join("a.tmp").exists());
+    }
+
+    #[test]
+    fn nothing_deletable_is_refused_with_the_reasons() {
+        let d = wide_fixture();
+        let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+        let root = s.tree().unwrap().root;
+        let e = s.delete_many(&[root], true).unwrap_err();
+        assert!(e.contains("Nothing was deleted") && e.contains("scanned drive or folder"), "{e}");
+        assert!(!s.is_busy());
+    }
+
+    #[test]
+    fn an_error_or_a_cancel_stops_the_rest() {
+        for (answer, says) in [(Err("Access is denied".to_string()), "Stopped at"), (Ok(false), "Cancelled; 2 not deleted")] {
+            let d = wide_fixture();
+            let disk = Disk {
+                delete: Arc::new(move |p, perm| if p.ends_with("a.tmp") { answer.clone() } else { disktree::win::delete_path(p, perm) }),
+                ..Disk::default()
+            };
+            let mut s = scanned(d.path().to_str().unwrap(), disk);
+            s.delete_many(&[node(&s, "a.tmp"), node(&s, "b.tmp")], true).unwrap();
+            let ev = until(&mut s, |s, _| !s.is_busy());
+            let n = notices(&ev);
+            assert!(n[0].contains(says), "{n:?}");
+            assert!(d.path().join("b.tmp").exists(), "the rest is left alone");
+        }
+    }
+}

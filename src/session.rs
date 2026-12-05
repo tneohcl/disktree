@@ -131,6 +131,20 @@ pub struct ScanJob {
     rx: Receiver<Result<Tree, String>>,
 }
 
+/// Several deletes, one after another (see [`Session::delete_many`]).
+struct Batch {
+    queue: std::collections::VecDeque<u32>,
+    permanent: bool,
+    deleted: usize,
+    freed: u64,
+    /// "name: why" for each item that was refused when its turn came.
+    skipped: Vec<String>,
+    /// Hard links elsewhere kept some of the data.
+    links_kept: bool,
+    /// What ended the batch early: the user cancelled, or an error.
+    stopped: Option<String>,
+}
+
 struct DeleteJob {
     node: u32,
     path: String,
@@ -152,6 +166,7 @@ pub struct Session {
     generation: u64,
     scanning: Option<ScanJob>,
     deleting: Option<DeleteJob>,
+    batch: Option<Batch>,
     watching: Option<WatchJob>,
     disk: Disk,
     /// The scanned folder was a link when the scan finished.
@@ -168,6 +183,7 @@ impl Session {
             generation: 0,
             scanning: None,
             deleting: None,
+            batch: None,
             watching: None,
             disk,
             root_link: false,
@@ -284,6 +300,12 @@ impl Session {
         if let Some(why) = changed_since_scan(t, n, self.root_link) {
             return Err(why);
         }
+        self.start_delete(n, permanent);
+        Ok(())
+    }
+
+    fn start_delete(&mut self, n: u32, permanent: bool) {
+        let Some(t) = &self.tree else { return };
         let path = t.path(n);
         let (tx, rx) = bounded(1);
         let (del, p2, wake) = (self.disk.delete.clone(), path.clone(), self.wake.clone());
@@ -292,7 +314,52 @@ impl Session {
             wake();
         });
         self.deleting = Some(DeleteJob { node: n, path, permanent, rx });
-        Ok(())
+    }
+
+    /// Delete several items, one after another. Items inside another of
+    /// them are left to it. Each is checked when its turn comes, as
+    /// [`Session::delete`] checks one ([`Session::action_blocked`]): a
+    /// refused one is skipped and named in the summary. The batch stops at
+    /// the first error, or when the user cancels a Windows dialog. One
+    /// summary notice at the end. Refused, with the reasons, if nothing
+    /// could be started.
+    pub fn delete_many(&mut self, items: &[u32], permanent: bool) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("wait for the current scan or delete to finish".into());
+        }
+        let t = self.tree.as_ref().ok_or("nothing is scanned")?;
+        let queue = t.without_nested(items).into();
+        self.batch = Some(Batch { queue, permanent, deleted: 0, freed: 0, skipped: Vec::new(), links_kept: false, stopped: None });
+        let mut out = Vec::new();
+        self.next_in_batch(&mut out);
+        match (self.deleting.is_some(), out.pop()) {
+            (false, Some(Event::Notice(msg, _))) => Err(msg),
+            _ => Ok(()),
+        }
+    }
+
+    /// Start the batch's next deletable item, or end the batch with its
+    /// summary.
+    fn next_in_batch(&mut self, out: &mut Vec<Event>) {
+        loop {
+            let Some(b) = &mut self.batch else { return };
+            let next = if b.stopped.is_none() { b.queue.pop_front() } else { None };
+            let Some(n) = next else {
+                let b = self.batch.take().unwrap();
+                out.push(batch_summary(&b));
+                return;
+            };
+            let permanent = b.permanent;
+            match self.action_blocked(n) {
+                None => return self.start_delete(n, permanent),
+                Some(why) => {
+                    let name = self.tree.as_ref().map(|t| t.name(n).to_string()).unwrap_or_default();
+                    if let Some(b) = &mut self.batch {
+                        b.skipped.push(format!("{name} ({why})"));
+                    }
+                }
+            }
+        }
     }
 
     /// After Windows menu command `verb` ran on `n`: watch whether the item
@@ -366,6 +433,32 @@ impl Session {
     }
 
     fn delete_done(&mut self, d: DeleteJob, r: Result<bool, String>, out: &mut Vec<Event>) {
+        if self.batch.is_some() {
+            let size = self.tree.as_ref().map(|t| t.node(d.node).t_alloc).unwrap_or(0);
+            let (mut deleted, mut links, mut stopped) = (false, false, None);
+            match r {
+                Ok(true) => {
+                    links = self.remove(d.node, out) > 0;
+                    deleted = true;
+                }
+                Ok(false) => stopped = Some(String::new()),
+                Err(e) => {
+                    if (self.disk.probe)(&d.path) == Probe::Missing {
+                        self.remove(d.node, out);
+                    }
+                    stopped = Some(format!("{}: {e}", d.path));
+                }
+            }
+            if let Some(b) = &mut self.batch {
+                if deleted {
+                    b.deleted += 1;
+                    b.freed += size;
+                }
+                b.links_kept |= links;
+                b.stopped = stopped;
+            }
+            return self.next_in_batch(out);
+        }
         match r {
             Ok(true) => {
                 let size = self.tree.as_ref().map(|t| bytes(t.node(d.node).t_alloc)).unwrap_or_default();
@@ -391,6 +484,40 @@ impl Session {
         }
     }
 
+}
+
+/// The one notice for a finished batch: what was deleted, skipped, and
+/// why it stopped early if it did.
+fn batch_summary(b: &Batch) -> Event {
+    let mut msg = String::new();
+    if b.deleted > 0 {
+        let how = if b.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
+        let items = if b.deleted == 1 { "1 item".to_string() } else { format!("{} items", b.deleted) };
+        msg = format!("{how}: {items} ({})", bytes(b.freed));
+        if b.links_kept {
+            msg.push_str(". Other hard links still use some of this data");
+        }
+    } else {
+        msg.push_str("Nothing was deleted");
+    }
+    if !b.skipped.is_empty() {
+        let shown: Vec<&str> = b.skipped.iter().take(3).map(|s| s.as_str()).collect();
+        let more = if b.skipped.len() > 3 { format!(" and {} more", b.skipped.len() - 3) } else { String::new() };
+        msg.push_str(&format!(". Skipped {}: {}{more}", b.skipped.len(), shown.join(", ")));
+    }
+    // The item the batch stopped on is not deleted either.
+    let left = b.queue.len() + 1;
+    match b.stopped.as_deref() {
+        Some("") => msg.push_str(&format!(". Cancelled; {left} not deleted")),
+        Some(e) => msg.push_str(&format!(". Stopped at {e}. Part of it may be deleted: rescan to see what is left")),
+        None => {}
+    }
+    msg.push('.');
+    let bad = b.deleted == 0 || b.stopped.as_deref().is_some_and(|e| !e.is_empty());
+    Event::Notice(msg, bad)
+}
+
+impl Session {
     fn watch_done(&mut self, w: WatchJob, found: Probe, out: &mut Vec<Event>) {
         match found {
             Probe::Missing if w.verb == "delete" => {

@@ -372,6 +372,20 @@ impl Tree {
         Some(cur)
     }
 
+    /// `items` without those inside another of them (deleting a folder
+    /// takes its contents too), in their given order, each once.
+    pub fn without_nested(&self, items: &[u32]) -> Vec<u32> {
+        let set: std::collections::HashSet<u32> = items.iter().copied().collect();
+        let mut out = Vec::new();
+        for &n in items {
+            let inside = self.ancestry(n).iter().rev().skip(1).any(|a| set.contains(a));
+            if !inside && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
     /// The `n` largest files (counted links only), largest first.
     pub fn largest_files(&self, n: usize, by_alloc: bool) -> Vec<u32> {
         let key = |i: &u32| {

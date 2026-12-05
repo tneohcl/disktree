@@ -413,3 +413,44 @@ fn the_toolbar_fits_the_smallest_window() {
         }
     }
 }
+
+fn ctrl_click_in_tree(h: &mut Harness<'static, DiskTreeApp>, label: &str) {
+    h.get_all_by_label(label).min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x)).unwrap().click_modifiers(Modifiers::COMMAND);
+    h.run_steps(2);
+}
+
+#[test]
+fn ctrl_click_marks_several_and_one_confirm_deletes_them() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    click_in_tree(&mut h, "loose.dat");
+    ctrl_click_in_tree(&mut h, "small");
+    assert!(h.query_by_label_contains("2 items marked").is_some(), "the selected item joins: loose.dat and small");
+    key(&mut h, Key::Delete, Modifiers::SHIFT);
+    assert_eq!(h.state().batch_pending(), Some((2, true)));
+    h.get_by_label("Delete permanently").click();
+    h.run_steps(2);
+    wait(&mut h);
+    assert!(!d.path().join("loose.dat").exists() && !d.path().join("small").exists());
+    assert!(d.path().join("big").exists());
+    assert!(h.state().notice().unwrap().starts_with("Deleted: 2 items"), "{:?}", h.state().notice());
+}
+
+#[test]
+fn a_plain_click_or_escape_unmarks() {
+    let d = fixture();
+    let mut h = app(d.path().to_str().unwrap());
+    click_in_tree(&mut h, "loose.dat");
+    ctrl_click_in_tree(&mut h, "small");
+    ctrl_click_in_tree(&mut h, "small");
+    assert!(h.query_by_label_contains("1 item marked").is_some(), "a second Ctrl+click unmarks");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.query_by_label_contains("marked").is_none());
+    ctrl_click_in_tree(&mut h, "small");
+    click_in_tree(&mut h, "big");
+    assert!(h.query_by_label_contains("marked").is_none(), "a plain click unmarks");
+    key(&mut h, Key::Delete, Modifiers::NONE);
+    assert_eq!(h.state().batch_pending(), None, "Delete without marks is the single-item dialog");
+    assert!(h.state().delete_pending().is_some());
+}

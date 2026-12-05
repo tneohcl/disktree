@@ -85,6 +85,10 @@ pub struct DiskTreeApp {
     menu_req: Option<u32>,
     /// Item waiting for confirmation before it is deleted (node, permanent).
     delete_ask: Option<(u32, bool)>,
+    /// Items marked with Ctrl+click, to delete together; and the batch
+    /// delete dialog (permanent or not) when it is open.
+    marked: Vec<u32>,
+    batch_ask: Option<bool>,
     /// The scanned tree, and scans, deletes and menu commands on it.
     session: Session,
     /// Modifier keys at the end of the previous frame (see `keyboard`).
@@ -204,6 +208,8 @@ impl DiskTreeApp {
             hwnd: None,
             menu_req: None,
             delete_ask: None,
+            marked: Vec::new(),
+            batch_ask: None,
             session: Session::new(disk, move || wake_ctx.request_repaint()),
             prev_mods: egui::Modifiers::NONE,
             notice: None,
@@ -357,6 +363,11 @@ impl DiskTreeApp {
         Some((self.session.tree()?.path(n), p))
     }
 
+    /// The batch delete dialog, if open: how many items, permanent or not.
+    pub fn batch_pending(&self) -> Option<(usize, bool)> {
+        Some((self.marked.len(), self.batch_ask?))
+    }
+
     /// The status-bar notice, if any.
     pub fn notice(&self) -> Option<String> {
         self.notice.as_ref().map(|n| n.0.clone())
@@ -437,7 +448,7 @@ impl DiskTreeApp {
 
     fn keyboard_events(&mut self, ctx: &egui::Context, start_mods: egui::Modifiers) {
         use egui::Modifiers as M;
-        if ctx.egui_wants_keyboard_input() || self.delete_ask.is_some() || egui::Popup::is_any_open(ctx) {
+        if ctx.egui_wants_keyboard_input() || self.delete_ask.is_some() || self.batch_ask.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let k = |m: M, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
@@ -479,6 +490,20 @@ impl DiskTreeApp {
             i.events.retain(|e| !matches!(e, egui::Event::Cut | egui::Event::Copy));
             (del, copy)
         });
+        if !self.marked.is_empty() {
+            if shift_delete || k(M::SHIFT, Key::Delete) {
+                self.batch_ask = Some(true);
+                return;
+            }
+            if k(M::NONE, Key::Delete) {
+                self.batch_ask = Some(false);
+                return;
+            }
+            if k(M::NONE, Key::Escape) {
+                self.marked.clear();
+                return;
+            }
+        }
         if self.selected != NONE {
             if shift_delete {
                 self.ask_delete(self.selected, true);
@@ -618,6 +643,25 @@ impl DiskTreeApp {
         self.set_focus_if_outside(n);
     }
 
+    /// A click on `n` in the tree or a list: with Ctrl it marks or unmarks
+    /// it (the item selected before joins the first time, as in Explorer);
+    /// without, the marks go.
+    fn mark_click(&mut self, n: u32, ctrl: bool) {
+        let Some(root) = self.session.tree().map(|t| t.root) else { return };
+        if !ctrl {
+            self.marked.clear();
+            return;
+        }
+        if self.marked.is_empty() && self.selected != NONE && self.selected != root && self.selected != n {
+            self.marked.push(self.selected);
+        }
+        if let Some(i) = self.marked.iter().position(|&m| m == n) {
+            self.marked.remove(i);
+        } else if n != root {
+            self.marked.push(n);
+        }
+    }
+
     fn ask_delete(&mut self, n: u32, permanent: bool) {
         if n == NONE {
             return;
@@ -631,7 +675,70 @@ impl DiskTreeApp {
         }
     }
 
+    /// Confirm deleting every marked item.
+    fn batch_dialog(&mut self, ctx: &egui::Context) {
+        let Some(perm_key) = self.batch_ask else { return };
+        let Some(t) = self.session.tree() else { return };
+        let items = t.without_nested(&self.marked);
+        let paths: Vec<String> = items.iter().map(|&n| t.path(n)).collect();
+        let remote = paths.iter().any(|p| win::is_remote(p));
+        let permanent = perm_key || remote;
+        let size: u64 = items.iter().map(|&n| t.node(n).t_alloc).sum();
+        let (mut confirm, mut cancel) = (false, false);
+        let red = pal().bad;
+        let modal = egui::Modal::new(egui::Id::unique("batch_dialog")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            let what = plural(items.len(), "item");
+            ui.heading(if permanent { format!("Delete {what} permanently?") } else { format!("Move {what} to the Recycle Bin?") });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for (&n, p) in items.iter().zip(&paths) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(bytes(t.node(n).t_alloc)).color(pal().text_dim)));
+                        ui.add(egui::Label::new(RichText::new(p).monospace()).truncate());
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(format!("{} on disk in all.", bytes(size)));
+            if remote {
+                ui.colored_label(red, "Some of them are on a network drive, which has no Recycle Bin.");
+            }
+            if permanent {
+                ui.colored_label(red, "They will be deleted permanently. This cannot be undone.");
+            } else {
+                ui.label(RichText::new("You can restore them from the Recycle Bin.").color(pal().text_dim));
+            }
+            ui.label(
+                RichText::new("Each is checked again just before it is deleted; anything protected or changed since the scan is skipped.")
+                    .color(pal().text_dim),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let label = if permanent { "Delete permanently" } else { "Move to Recycle Bin" };
+                let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { pal().text }))
+                    .fill(if permanent { pal().danger_fill } else { ui.visuals().widgets.inactive.weak_bg_fill });
+                confirm = ui.add(btn).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.batch_ask = None;
+            return;
+        }
+        if confirm {
+            self.batch_ask = None;
+            match self.session.delete_many(&items, permanent) {
+                Ok(()) => self.marked.clear(),
+                Err(why) => self.notice = Some((why, true)),
+            }
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
+        if self.batch_ask.is_some() {
+            return self.batch_dialog(ctx);
+        }
         let Some((n, perm_key)) = self.delete_ask else { return };
         let Some(t) = self.session.tree() else { return };
         let path = t.path(n);
@@ -703,7 +810,10 @@ impl DiskTreeApp {
             match e {
                 Event::Scanned => self.on_scanned(),
                 Event::ScanFailed(e) => self.error = Some(e),
-                Event::Removed => self.on_removed(),
+                Event::Removed => {
+                    self.marked.clear();
+                    self.on_removed()
+                }
                 Event::Notice(msg, bad) => self.notice = Some((msg, bad)),
             }
         }
@@ -801,6 +911,8 @@ impl DiskTreeApp {
             }
         }
         self.picked = None;
+        self.marked.clear();
+        self.batch_ask = None;
         self.largest = tree.largest_files(1000, true);
         self.types = tree.ext_summary();
         self.expanded.clear();
@@ -1194,6 +1306,15 @@ impl DiskTreeApp {
                 ui.colored_label(pal().bad, format!("Scan failed: {e}"));
                 return;
             }
+            if !self.marked.is_empty()
+                && let Some(t) = self.session.tree()
+            {
+                let items = t.without_nested(&self.marked);
+                let size: u64 = items.iter().map(|&n| t.node(n).t_alloc).sum();
+                ui.colored_label(pal().accent, format!("{} marked ({size})", plural(self.marked.len(), "item"), size = bytes(size)));
+                ui.label(RichText::new("Delete: to the Recycle Bin · Shift+Delete: permanently · Esc: unmark · Ctrl+click: mark or unmark").color(pal().text_dim));
+                return;
+            }
             if let Some((msg, bad)) = &self.notice {
                 let c = if *bad { pal().bad } else { pal().accent };
                 ui.colored_label(c, msg);
@@ -1422,6 +1543,7 @@ impl DiskTreeApp {
             None
         };
         let mut clicked: Option<u32> = None;
+        let mut primary = false;
         let mut toggle: Option<u32> = None;
         let mut focus_to: Option<u32> = None;
         let mut new_sort: Option<SortCol> = None;
@@ -1480,6 +1602,7 @@ impl DiskTreeApp {
         let tree = self.session.tree().unwrap();
         let rows = &self.rows;
         let selected = self.selected;
+        let marked = &self.marked;
         let expanded = &self.expanded;
         let kinds = self.session.kinds();
         tb.header(22.0, |mut h| {
@@ -1513,7 +1636,7 @@ impl DiskTreeApp {
             body.rows(ROW_H, rows.len(), |mut row| {
                 let (n, depth) = rows[row.index()];
                 let nd = tree.node(n);
-                row.set_selected(n == selected);
+                row.set_selected(n == selected || marked.contains(&n));
                 let has_kids = !tree.children(n).is_empty();
                 row.col(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1605,6 +1728,7 @@ impl DiskTreeApp {
                 let resp = row.response();
                 if resp.clicked() {
                     clicked = Some(n);
+                    primary = true;
                 }
                 if resp.double_clicked() && has_kids {
                     toggle = Some(n);
@@ -1661,6 +1785,10 @@ impl DiskTreeApp {
         }
         if let Some(n) = clicked {
             self.nav_list = false;
+            if primary {
+                let ctrl = ui.input(|i| i.modifiers.command);
+                self.mark_click(n, ctrl);
+            }
             self.selected = n;
             self.set_focus_if_outside(n);
         }
@@ -1895,11 +2023,13 @@ impl DiskTreeApp {
                     TileKind::File | TileKind::Dir => {
                         self.picked = None;
                         self.nav_list = false;
+                        self.marked.clear();
                         self.select(h.node);
                     }
                     _ => {
                         // Aggregates have no path of their own: select their folder.
                         self.nav_list = false;
+                        self.marked.clear();
                         self.select(h.node);
                         self.picked = Some(h);
                     }
@@ -1978,7 +2108,7 @@ impl DiskTreeApp {
             .body(|body| {
                 body.rows(ROW_H, items.len(), |mut row| {
                     let n = items[row.index()];
-                    row.set_selected(n == self.selected);
+                    row.set_selected(n == self.selected || self.marked.contains(&n));
                     row.col(|ui| right(ui, &bytes(crate::search::size_of(t.node(n)))));
                     row.col(|ui| {
                         let nd = t.node(n);
@@ -2036,6 +2166,10 @@ impl DiskTreeApp {
             self.menu_req = menu;
         }
         if let Some(n) = pick {
+            if menu.is_none() {
+                let ctrl = self.ctx.input(|i| i.modifiers.command);
+                self.mark_click(n, ctrl);
+            }
             self.nav_list = true;
             self.select(n);
             self.set_focus(n);
@@ -2189,6 +2323,11 @@ impl DiskTreeApp {
             }
         }
     }
+}
+
+/// "1 item", "3 items".
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 { format!("1 {what}") } else { format!("{} {what}s", count(n as u64)) }
 }
 
 /// A legend / list colour marker.
