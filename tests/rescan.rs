@@ -364,3 +364,28 @@ fn a_windows_delete_seen_after_a_folder_scan_still_takes_the_item_out() {
     let t = s.tree().unwrap();
     assert!(!(0..t.nodes.len() as u32).any(|i| t.name(i) == "s.txt" && !t.node(i).has(flags::DELETED)));
 }
+
+#[test]
+fn a_windows_delete_seen_during_a_folder_scan_is_applied_after_it() {
+    let (d, _) = fixture();
+    for i in 0..2000 {
+        fs::write(d.path().join("big").join(format!("f{i}.bin")), b"x").unwrap();
+    }
+    let disk = Disk {
+        probe: std::sync::Arc::new(|p: &str| {
+            if p.ends_with("s.txt") { disktree::session::Probe::Missing } else { disktree::session::Probe::Present }
+        }),
+        ..Disk::default()
+    };
+    let mut s = Session::new(disk, || {});
+    s.scan(ScanRequest { path: d.path().to_str().unwrap().into(), force_walk: true, skip_streams: false }).unwrap();
+    until(&mut s, |e| e.contains(&Event::Scanned));
+    s.rescan_folder(live(&s, "big")).unwrap();
+    s.watch_after_command(live(&s, "s.txt"), "delete");
+    // The watcher answers at once; the folder scan takes longer.
+    let ev = until(&mut s, |e| e.contains(&Event::Removed));
+    let at = |f: fn(&Event) -> bool| ev.iter().position(f).unwrap();
+    assert!(at(|e| matches!(e, Event::Refreshed(_))) < at(|e| *e == Event::Removed), "{ev:?}");
+    let t = s.tree().unwrap();
+    assert!(!(0..t.nodes.len() as u32).any(|i| t.name(i) == "s.txt" && !t.node(i).has(flags::DELETED)), "it stays deleted");
+}

@@ -657,7 +657,11 @@ impl Session {
             // tree's.
             self.delete_done(d, r, &mut out);
         }
+        // During a folder scan a removal would be undone by the tree it is
+        // building (from a snapshot): the answer waits for the scan to end.
+        let folder_scan = self.scanning.as_ref().is_some_and(|s| s.folder.is_some());
         if let Some(w) = &self.watching
+            && !folder_scan
             && let Ok(found) = w.rx.try_recv()
         {
             let mut w = self.watching.take().unwrap();
