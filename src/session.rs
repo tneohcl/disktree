@@ -13,7 +13,7 @@
 
 use crate::format::bytes;
 use crate::kind::{Kind, node_kinds};
-use crate::model::{NONE, Tree, flags};
+use crate::model::{Tree, flags};
 use crate::scan::{Progress, ScanRequest, scan};
 use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
@@ -171,7 +171,8 @@ impl Default for Disk {
 /// The worker of [`Session::rescan_folder`]: check folder `n` of `snap` on
 /// disk, walk it, and build the tree with its new contents, with a line for
 /// the user.
-fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, progress: &Progress) -> Result<(Tree, String), String> {
+#[allow(clippy::too_many_arguments)]
+fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, drive_figures: bool, progress: &Progress) -> Result<(Tree, String), String> {
     use std::os::windows::fs::MetadataExt;
     if let Some(why) = changed_since_scan(snap, n, root_link) {
         return Err(why.to_string());
@@ -194,7 +195,7 @@ fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, 
         let r = sub.root as usize;
         sub.nodes[r].mtime = md.last_write_time();
     }
-    let volume = snap.stats.volume.as_ref().and_then(|_| crate::win::volume_info(&snap.path(snap.root)));
+    let volume = snap.stats.volume.as_ref().filter(|_| drive_figures).and_then(|_| crate::win::volume_info(&snap.path(snap.root)));
     let tree = snap.with_folder(n, &sub, volume)?;
     let r = &sub.nodes[sub.root as usize];
     let (files, errors) = (r.t_files, sub.stats.errors);
@@ -424,6 +425,10 @@ impl Session {
         }
         let path = snap.path(n);
         let skip_streams = snap.stats.note.as_deref().is_some_and(|s| s.contains("alternate data streams not counted"));
+        // A Windows-menu delete still being watched may already have freed
+        // space the snapshot still counts: the drive's figures (and the
+        // "not scanned" filler sized from them) wait for the next scan.
+        let drive_figures = self.watching.is_none();
         let root_link = self.root_link;
         let progress = Arc::new(Progress::default());
         let (tx, rx) = bounded(1);
@@ -431,7 +436,7 @@ impl Session {
         std::thread::Builder::new()
             .name("rescan".into())
             .spawn(move || {
-                let _ = tx.send(rescan(&snap, n, root_link, &path2, skip_streams, &p2));
+                let _ = tx.send(rescan(&snap, n, root_link, &path2, skip_streams, drive_figures, &p2));
                 wake();
             })
             .expect("spawn scan thread");
@@ -664,14 +669,14 @@ impl Session {
             && !folder_scan
             && let Ok(found) = w.rx.try_recv()
         {
-            let mut w = self.watching.take().unwrap();
-            // A folder scan since (a full scan or another tree drops the
-            // watcher): the item by name in the new tree.
-            if w.generation != self.generation {
-                w.node = self.tree.as_ref().and_then(|t| t.find_below_root(&w.names)).unwrap_or(NONE);
-            }
-            if w.node != NONE {
+            let w = self.watching.take().unwrap();
+            if w.generation == self.generation {
                 self.watch_done(w, found, &mut out);
+            } else if let Some(n) = self.tree.as_ref().and_then(|t| t.find_below_root(&w.names)) {
+                // A folder scan since (a full scan or another tree drops
+                // the watcher): what was seen may be out of date (a file
+                // restored meanwhile), so look again at the item by name.
+                self.watch_after_command(n, &w.verb);
             }
         }
         out

@@ -389,3 +389,39 @@ fn a_windows_delete_seen_during_a_folder_scan_is_applied_after_it() {
     let t = s.tree().unwrap();
     assert!(!(0..t.nodes.len() as u32).any(|i| t.name(i) == "s.txt" && !t.node(i).has(flags::DELETED)), "it stays deleted");
 }
+
+#[test]
+fn a_file_restored_during_a_folder_scan_is_not_taken_out_afterwards() {
+    let (d, _) = fixture();
+    for i in 0..2000 {
+        fs::write(d.path().join("big").join(format!("f{i}.bin")), b"x").unwrap();
+    }
+    // Gone at the first look (during the folder scan), back at every later one.
+    let looks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let l2 = looks.clone();
+    let disk = Disk {
+        probe: std::sync::Arc::new(move |p: &str| {
+            let first = l2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if p.ends_with("s.txt") && first { disktree::session::Probe::Missing } else { disktree::session::Probe::Present }
+        }),
+        watch_limit: Duration::from_millis(300),
+        ..Disk::default()
+    };
+    let mut s = Session::new(disk, || {});
+    s.scan(ScanRequest { path: d.path().to_str().unwrap().into(), force_walk: true, skip_streams: false }).unwrap();
+    until(&mut s, |e| e.contains(&Event::Scanned));
+    s.rescan_folder(live(&s, "big")).unwrap();
+    s.watch_after_command(live(&s, "s.txt"), "delete");
+    until(&mut s, refreshed);
+    let start = Instant::now();
+    let mut ev = Vec::new();
+    while s.is_watching() {
+        ev.extend(s.poll());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ev.extend(s.poll());
+    assert!(!ev.contains(&Event::Removed), "{ev:?}");
+    live(&s, "s.txt");
+    assert!(looks.load(std::sync::atomic::Ordering::SeqCst) > 1, "it was looked at again");
+}
