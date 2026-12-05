@@ -86,6 +86,11 @@ pub struct Disk {
     pub probe: Arc<dyn Fn(&str) -> Probe + Send + Sync>,
     /// How long to watch an item after a Windows menu command.
     pub watch_limit: Duration,
+    /// The scanner ([`crate::scan::scan`]).
+    pub scan: Arc<dyn Fn(&ScanRequest, &Progress) -> Result<Tree, String> + Send + Sync>,
+    /// After Stop, how long to wait for the scanner to hand over what it
+    /// read before letting go of it (a call to a dead share can hang).
+    pub stop_grace: Duration,
 }
 
 impl Default for Disk {
@@ -94,6 +99,8 @@ impl Default for Disk {
             delete: Arc::new(crate::win::delete_path),
             probe: Arc::new(probe_path),
             watch_limit: Duration::from_secs(30),
+            scan: Arc::new(scan),
+            stop_grace: Duration::from_secs(2),
         }
     }
 }
@@ -116,6 +123,8 @@ pub struct ScanJob {
     pub progress: Arc<Progress>,
     pub started: Instant,
     pub path: String,
+    /// When Stop was pressed.
+    pub stopped: Option<Instant>,
     rx: Receiver<Result<Tree, String>>,
 }
 
@@ -213,22 +222,26 @@ impl Session {
         }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = bounded(1);
-        let (p2, wake) = (progress.clone(), self.wake.clone());
+        let (p2, wake, run) = (progress.clone(), self.wake.clone(), self.disk.scan.clone());
         let path = req.path.clone();
         std::thread::Builder::new()
             .name("scan".into())
             .spawn(move || {
-                let _ = tx.send(scan(&req, &p2));
+                let _ = tx.send(run(&req, &p2));
                 wake();
             })
             .expect("spawn scan thread");
-        self.scanning = Some(ScanJob { progress, started: Instant::now(), path, rx });
+        self.scanning = Some(ScanJob { progress, started: Instant::now(), path, stopped: None, rx });
         Ok(())
     }
 
-    pub fn stop_scan(&self) {
-        if let Some(s) = &self.scanning {
+    /// Stop the scan. A walk hands over what it read so far; a scanner
+    /// stuck in a slow call is let go after [`Disk::stop_grace`] (see
+    /// [`Session::poll`]), so the window is never held up by it.
+    pub fn stop_scan(&mut self) {
+        if let Some(s) = &mut self.scanning {
             s.progress.cancel.store(true, Ordering::Relaxed);
+            s.stopped.get_or_insert_with(Instant::now);
         }
     }
 
@@ -320,8 +333,15 @@ impl Session {
                     self.watching = None;
                     out.push(Event::Scanned);
                 }
+                Err(e) if e == "cancelled" => out.push(Event::Notice("Scan stopped.".into(), false)),
                 Err(e) => out.push(Event::ScanFailed(e)),
             }
+        } else if let Some(s) = &self.scanning
+            && s.stopped.is_some_and(|t| t.elapsed() >= self.disk.stop_grace)
+        {
+            // Its answer, if it ever comes, goes nowhere.
+            self.scanning = None;
+            out.push(Event::Notice("Scan stopped. A slow drive did not answer in time, so this scan has no results.".into(), false));
         }
         if let Some(d) = &self.deleting
             && let Ok(r) = d.rx.try_recv()

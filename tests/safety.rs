@@ -164,3 +164,36 @@ fn a_drive_that_does_not_answer_says_why() {
     assert_eq!(drive_problem(&e(0x8007_0043)), "not connected");
     assert_eq!(drive_problem(&e(0x8007_001F)), "not responding");
 }
+
+#[test]
+fn a_walk_stopped_early_marks_the_folders_it_did_not_reach() {
+    use disktree::scan::Progress;
+    use std::sync::atomic::Ordering;
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..300 {
+        let sub = d.path().join(format!("d{i:03}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("x.bin"), b"12345").unwrap();
+    }
+    let p = Progress::default();
+    let root = d.path().to_str().unwrap().to_string();
+    let t = std::thread::scope(|sc| {
+        // Stop as soon as the top folder has been listed.
+        sc.spawn(|| {
+            while p.files.load(Ordering::Relaxed) == 0 {
+                std::hint::spin_loop();
+            }
+            p.cancel.store(true, Ordering::Relaxed);
+        });
+        disktree::walk::scan_walk_with(&root, &p, false).unwrap()
+    });
+    assert!(t.stats.stopped);
+    assert_eq!(t.children(t.root).len(), 300, "the top folder was read");
+    let unreached = t.children(t.root).iter().filter(|&&c| t.node(c).has(flags::ERROR)).count();
+    assert!(unreached > 0, "some folders were not reached before Stop");
+    assert_eq!(t.stats.errors as usize, unreached, "each one is counted as unreadable");
+    for &c in t.children(t.root) {
+        let read = !t.children(c).is_empty();
+        assert!(read != t.node(c).has(flags::ERROR), "a folder is either read or marked");
+    }
+}

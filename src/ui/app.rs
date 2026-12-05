@@ -1286,7 +1286,7 @@ impl DiskTreeApp {
         let total = r.progress.total.load(Ordering::Relaxed);
         let secs = r.started.elapsed().as_secs_f32();
         let path = r.path.clone();
-        let phase = r.progress.phase().to_string();
+        let phase = if r.stopped.is_some() { "stopping, keeping what was read".to_string() } else { r.progress.phase().to_string() };
         let mut stop = false;
         let size = Vec2::new(520.0_f32.min(ui.available_width() - 20.0), 150.0);
         let rect = Rect::from_center_size(ui.max_rect().center() - Vec2::new(0.0, 40.0), size);

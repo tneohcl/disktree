@@ -103,7 +103,8 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
             }
             // Make the space the walk could not see visible instead of hiding it.
             match &vol {
-                Some(v) if v.used() > t.node(t.root).t_alloc => {
+                // A stopped walk is short by design: no filler for that.
+                Some(v) if !t.stats.stopped && v.used() > t.node(t.root).t_alloc => {
                     let gap = v.used() - t.node(t.root).t_alloc;
                     let (mut b, st) = TreeBuilder::reopen(t);
                     b.add(
@@ -117,6 +118,13 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
             }
         }
     };
+    if tree.stats.stopped {
+        let n = "stopped before the end: partial results (folders not reached are marked unreadable)";
+        note = Some(match note {
+            Some(o) => format!("{n}; {o}"),
+            None => n.to_string(),
+        });
+    }
     tree.stats.note = note;
     tree.stats.volume = vol;
     tree.stats.elapsed = start.elapsed();

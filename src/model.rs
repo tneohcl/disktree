@@ -107,6 +107,8 @@ pub struct ScanStats {
     pub note: Option<String>,
     /// Capacity of the scanned volume, when a whole drive was scanned.
     pub volume: Option<VolumeInfo>,
+    /// Stopped before the end: the tree holds what was read by then.
+    pub stopped: bool,
 }
 
 /// Capacity numbers as Windows reports them (drive Properties).

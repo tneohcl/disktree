@@ -232,3 +232,64 @@ mod after_a_windows_command {
         assert_eq!(probe_path(&format!("{p}\\nope\\deeper")), Probe::Missing, "path not found too");
     }
 }
+
+mod stop {
+    use super::*;
+
+    fn with_scanner(
+        f: impl Fn(&ScanRequest, &disktree::scan::Progress) -> Result<disktree::model::Tree, String> + Send + Sync + 'static,
+    ) -> Session {
+        Session::new(Disk { scan: Arc::new(f), stop_grace: Duration::from_millis(200), ..Disk::default() }, || {})
+    }
+
+    #[test]
+    fn a_stopped_walk_keeps_what_it_read() {
+        let d = fixture();
+        // Stopped before it starts: still a tree, marked as partial.
+        let mut s = with_scanner(|r, p| {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            disktree::scan::scan(r, p)
+        });
+        s.scan(req(d.path().to_str().unwrap())).unwrap();
+        s.stop_scan();
+        let ev = until(&mut s, |s, _| !s.is_busy());
+        assert!(ev.contains(&Event::Scanned), "{ev:?}");
+        let t = s.tree().unwrap();
+        assert!(t.stats.stopped);
+        assert!(t.stats.note.as_deref().unwrap().contains("stopped before the end"));
+    }
+
+    #[test]
+    fn a_scanner_stuck_on_a_slow_drive_is_let_go() {
+        let d = fixture();
+        // A scanner that never answers (and ignores Stop) for one path,
+        // as a call to a dead share can.
+        let mut s2 = with_scanner(|r, p| {
+            if r.path.ends_with("slow") {
+                std::thread::sleep(Duration::from_secs(10));
+                return Err("never".into());
+            }
+            disktree::scan::scan(r, p)
+        });
+        s2.scan(req(d.path().to_str().unwrap())).unwrap();
+        until(&mut s2, |_, e| e.contains(&Event::Scanned));
+        let files_before = files(&s2);
+        s2.scan(req(&format!("{}\\slow", d.path().display()))).unwrap();
+        let t0 = Instant::now();
+        s2.stop_scan();
+        let ev = until(&mut s2, |s, _| !s.is_busy());
+        assert!(t0.elapsed() < Duration::from_secs(2), "let go after the grace time, not after the scanner");
+        assert!(notices(&ev)[0].contains("did not answer"), "{ev:?}");
+        assert_eq!(files(&s2), files_before, "the last tree stays");
+        s2.scan(req(d.path().to_str().unwrap())).unwrap();
+        until(&mut s2, |_, e| e.contains(&Event::Scanned));
+    }
+
+    #[test]
+    fn a_cancelled_scan_is_a_notice_not_a_failure() {
+        let mut s = with_scanner(|_, _| Err("cancelled".into()));
+        s.scan(req("C:\\")).unwrap();
+        let ev = until(&mut s, |s, _| !s.is_busy());
+        assert_eq!(ev, vec![Event::Notice("Scan stopped.".into(), false)]);
+    }
+}

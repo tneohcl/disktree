@@ -341,9 +341,9 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
         let sh = &sh;
         s.spawn(move |s2| visit(s2, root_path, 0, sh));
     });
-    if progress.cancel.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
+    // Stopped: keep what was read. Folders not reached are marked
+    // unreadable below, so the gap is visible (and is:unreadable lists them).
+    let stopped = progress.cancel.load(Ordering::Relaxed);
     progress.set_phase("building tree");
 
     let Shared { next_id, listings, stream_errors, .. } = sh;
@@ -367,8 +367,14 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
     // in a shallow folder is the one that counts, deterministically.
     let mut queue = std::collections::VecDeque::from([0u32]);
     while let Some(id) = queue.pop_front() {
-        let Some(l) = by_id[id as usize].take() else { continue };
         let parent = node_of[id as usize];
+        let Some(l) = by_id[id as usize].take() else {
+            if parent != TreeBuilder::ROOT {
+                b.mark(parent, flags::ERROR);
+                errors += 1;
+            }
+            continue;
+        };
         if l.own_alloc > 0 {
             if parent == TreeBuilder::ROOT {
                 b.set_root_entry(Entry { is_dir: true, alloc: l.own_alloc, ..Default::default() });
@@ -426,6 +432,6 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
             }
         }
     }
-    let stats = ScanStats { mode: ScanMode::Walk, errors, stream_errors: stream_errors.into_inner(), ..Default::default() };
+    let stats = ScanStats { mode: ScanMode::Walk, errors, stream_errors: stream_errors.into_inner(), stopped, ..Default::default() };
     Ok(b.finish(stats))
 }
