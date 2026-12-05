@@ -104,6 +104,12 @@ pub fn drive_problem(e: &windows::core::Error) -> String {
 /// answer, so call this off the UI thread. An elevated process does not see
 /// the drives the user mapped without elevation.
 pub fn list_drives(removable: bool) -> Vec<DriveInfo> {
+    drive_letters(removable).into_iter().filter_map(|(root, kind)| probe_drive(root, kind)).collect()
+}
+
+/// The drive letters and their kinds, without asking the drives anything
+/// (fast, even with a dead network drive mapped).
+pub fn drive_letters(removable: bool) -> Vec<(String, DriveKind)> {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
     for i in 0..26 {
@@ -118,18 +124,42 @@ pub fn list_drives(removable: bool) -> Vec<DriveInfo> {
             DRIVE_REMOVABLE if removable => DriveKind::Removable,
             _ => continue,
         };
-        let remote = if kind == DriveKind::Network { unc_of(&root) } else { None };
-        let (info, problem) = match volume_status(&root) {
-            Ok(v) => (Some(v), String::new()),
-            Err(e) => (None, drive_problem(&e)),
-        };
-        // An empty card reader or USB slot has no volume: leave it out.
-        if kind == DriveKind::Removable && info.is_none() {
-            continue;
-        }
-        out.push(DriveInfo { label: volume_label(&root), root, kind, remote, info, problem });
+        out.push((root, kind));
     }
     out
+}
+
+/// Ask one drive for its label, share and space. Can take seconds for a
+/// network drive. `None` for an empty card reader or USB slot.
+pub fn probe_drive(root: String, kind: DriveKind) -> Option<DriveInfo> {
+    let remote = if kind == DriveKind::Network { unc_of(&root) } else { None };
+    let (info, problem) = match volume_status(&root) {
+        Ok(v) => (Some(v), String::new()),
+        Err(e) => (None, drive_problem(&e)),
+    };
+    if kind == DriveKind::Removable && info.is_none() {
+        return None;
+    }
+    Some(DriveInfo { label: volume_label(&root), root, kind, remote, info, problem })
+}
+
+/// Every drive (as [`list_drives`]), each asked on its own thread and sent
+/// as soon as it answers, so a slow network drive holds up only itself.
+/// The channel closes when the last one has answered.
+pub fn stream_drives(removable: bool, done: impl Fn() + Send + Sync + 'static) -> crossbeam_channel::Receiver<DriveInfo> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let done = std::sync::Arc::new(done);
+    for (root, kind) in drive_letters(removable) {
+        let (tx, done) = (tx.clone(), done.clone());
+        let _ = std::thread::Builder::new().name("drive".into()).spawn(move || {
+            if let Some(d) = probe_drive(root, kind) {
+                let _ = tx.send(d);
+            }
+            drop(tx);
+            done();
+        });
+    }
+    rx
 }
 
 /// The `\\server\share` a mapped drive letter points at.

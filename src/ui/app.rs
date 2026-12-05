@@ -75,7 +75,10 @@ pub struct DiskTreeApp {
     /// Drives for the picker; refreshed on a worker thread because network
     /// drives can take seconds to answer.
     drive_list: Vec<win::DriveInfo>,
-    drives_rx: Option<crossbeam_channel::Receiver<Vec<win::DriveInfo>>>,
+    /// Drives arriving one by one while the list refreshes, and the ones
+    /// that answered so far (the rest are dropped when all have answered).
+    drives_rx: Option<crossbeam_channel::Receiver<win::DriveInfo>>,
+    drives_seen: Vec<String>,
     /// Main window handle, for the Windows right-click menu.
     hwnd: Option<isize>,
     /// Right-click on an item: open the Windows menu for it after this frame.
@@ -186,6 +189,7 @@ impl DiskTreeApp {
         let mut app = DiskTreeApp {
             drive_list: Vec::new(),
             drives_rx: None,
+            drives_seen: Vec::new(),
             hwnd: None,
             menu_req: None,
             delete_ask: None,
@@ -369,21 +373,33 @@ impl DiskTreeApp {
         if self.drives_rx.is_some() {
             return;
         }
-        let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx2 = ctx.clone();
-        let _ = std::thread::Builder::new().name("drives".into()).spawn(move || {
-            let _ = tx.send(win::list_drives(true));
-            ctx2.request_repaint();
-        });
-        self.drives_rx = Some(rx);
+        self.drives_seen.clear();
+        self.drives_rx = Some(win::stream_drives(true, move || ctx2.request_repaint()));
     }
 
+    /// Take in the drives that answered; each shows as soon as it does, in
+    /// letter order, so a slow network drive does not hide the others.
     fn poll_drives(&mut self) {
-        if let Some(rx) = &self.drives_rx
-            && let Ok(list) = rx.try_recv()
-        {
-            self.drive_list = list;
-            self.drives_rx = None;
+        let Some(rx) = &self.drives_rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(d) => {
+                    self.drives_seen.push(d.root.clone());
+                    match self.drive_list.binary_search_by(|x| x.root.cmp(&d.root)) {
+                        Ok(i) => self.drive_list[i] = d,
+                        Err(i) => self.drive_list.insert(i, d),
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    // All answered: drop drives that are gone since last time.
+                    let seen = std::mem::take(&mut self.drives_seen);
+                    self.drive_list.retain(|d| seen.contains(&d.root));
+                    self.drives_rx = None;
+                    break;
+                }
+            }
         }
     }
 
