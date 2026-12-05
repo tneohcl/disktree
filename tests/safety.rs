@@ -136,3 +136,19 @@ fn a_scanned_folder_replaced_by_a_junction_is_refused() {
     assert!(s.delete(keep, true).is_err());
     assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
 }
+
+#[test]
+fn the_desktop_explorer_starts_programs_for_us() {
+    // The route "Restart without administrator rights" takes: Explorer runs
+    // the program, so it gets Explorer's (normal user) rights. A hidden cmd
+    // writes a marker to prove it ran.
+    let d = tempfile::tempdir().unwrap();
+    let marker = d.path().join("ran.txt");
+    let args = format!("/c echo ok> \"{}\"", marker.display());
+    disktree::win::shell_execute_as_user("cmd.exe", &args, false).unwrap();
+    let t0 = Instant::now();
+    while !marker.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "Explorer never started the program");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

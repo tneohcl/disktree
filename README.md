@@ -70,7 +70,7 @@ Cost of the per-file stream query, measured on this PC (release build, directory
 
 If a stream query fails, the folder listing's figure is kept, and the status bar shows "N items: streams unreadable". The MFT reader counts streams at no extra cost.
 
-The **Run as administrator** button relaunches disktree elevated with the same target. Windows shows its UAC prompt and you decide; if you decline, the window keeps running.
+The **Run as administrator** button relaunches disktree elevated with the same target. Windows shows its UAC prompt and you decide; if you decline, the window keeps running. To go back, click the **Administrator** badge and choose **Restart without administrator rights**: Explorer starts a normal copy with the same target (an elevated program cannot drop its own rights), and the admin window closes.
 Without admin rights a full-drive scan still works (C: 9 s instead of 0.9 s, E: 2.7 s instead of 1.1 s on this PC). Space it cannot see is shown as one `[not scanned: system & unreadable]` item, so the total still matches the drive (C: 26 GB or 12 % of used space, E: 35 GB or 3 %). A bar under the toolbar says how much that is, what it usually holds (restore points and shadow copies in System Volume Information, the NTFS file table, other users' folders) and offers **Run as administrator** and **Show N unreadable folders** (a search for `is:unreadable`). Hovering the item explains it too. The bar can be closed until the next scan.
 
 ## How sizes are counted

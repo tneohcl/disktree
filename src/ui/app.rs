@@ -244,6 +244,14 @@ impl DiskTreeApp {
         self
     }
 
+    /// Show the window as if it ran as administrator (for tests: the
+    /// controls only, scans still use the real rights).
+    #[doc(hidden)]
+    pub fn showing_admin(mut self) -> Self {
+        self.elevated = true;
+        self
+    }
+
     /// The layout as it stands now.
     pub fn layout(&self) -> Layout {
         Layout {
@@ -747,6 +755,15 @@ impl DiskTreeApp {
         }
     }
 
+    /// Start again without administrator rights, same target. Explorer starts
+    /// the new copy; if it can't, this window keeps running.
+    fn run_as_user(&mut self, ctx: &egui::Context) {
+        match win::relaunch_as_user(&[&self.target]) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.error = Some(format!("Couldn't restart without administrator rights: {e}")),
+        }
+    }
+
     /// List the folders that could not be read on the Search tab.
     fn show_unreadable(&mut self) {
         self.search.text = "is:unreadable".into();
@@ -979,8 +996,24 @@ impl DiskTreeApp {
                     }
                 });
                 if self.elevated {
-                    pill(ui, icons::SHIELD, "Administrator", pal().accent)
-                        .on_hover_text("Running as administrator: whole NTFS drives are read from the MFT in seconds.");
+                    // The badge is also the way back: a click opens one item.
+                    let badge = pill(ui, icons::SHIELD, "Administrator", pal().accent);
+                    let badge = ui
+                        .interact(badge.rect, badge.id.with("admin_menu"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Running as administrator: whole NTFS drives are read from the MFT in seconds.\nClick for the option to restart without.");
+                    badge.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Administrator"));
+                    egui::Popup::menu(&badge).show(|ui| {
+                        let busy = self.session.is_busy();
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Restart without administrator rights"))
+                            .on_hover_text("Open this folder again as your normal user: deletes and the Windows menu then run without admin rights. Scans walk folders (slower).")
+                            .on_disabled_hover_text("Wait for the current scan or delete to finish.")
+                            .clicked()
+                        {
+                            self.run_as_user(ui.ctx());
+                        }
+                    });
                 } else if ui
                     .add(egui::Button::new(icon_text(icons::SHIELD, "Run as administrator")).min_size(Vec2::new(0.0, 26.0)))
                     .on_hover_text(

@@ -264,6 +264,56 @@ pub fn relaunch_as_admin(args: &[&str]) -> bool {
     r.0 as isize > 32
 }
 
+/// Start this program again WITHOUT administrator rights, with `args`.
+/// An elevated process cannot drop its rights, so the desktop's own Explorer
+/// (which runs as the signed-in user, not elevated) is asked to start it.
+/// Returns the reason if that failed; the caller keeps running.
+pub fn relaunch_as_user(args: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    shell_execute_as_user(&exe.to_string_lossy(), &command_line(args), true).map_err(|e| e.message().to_string())
+}
+
+/// Ask the desktop Explorer to run `file` with `args`, so it starts with
+/// Explorer's rights (normally not elevated). `show` false starts it hidden.
+pub fn shell_execute_as_user(file: &str, args: &str, show: bool) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
+        IServiceProvider,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows, SID_STopLevelBrowser,
+        SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::core::{BSTR, Interface};
+    unsafe {
+        // The UI thread may already be in COM; then this is a no-op.
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let r = (|| {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let (loc, root) = (VARIANT::from(0i32), VARIANT::default()); // CSIDL_DESKTOP
+            let mut hwnd = 0i32;
+            let desktop = windows.FindWindowSW(&loc, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+            let browser: IShellBrowser = desktop.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+            let view: IShellView = browser.QueryActiveShellView()?;
+            let folder: IShellFolderViewDual = view.GetItemObject::<IDispatch>(SVGIO_BACKGROUND)?.cast()?;
+            let shell: IShellDispatch2 = folder.Application()?.cast()?;
+            let none = VARIANT::default();
+            shell.ShellExecute(
+                &BSTR::from(file),
+                &VARIANT::from(BSTR::from(args)),
+                &none,
+                &none,
+                &VARIANT::from(if show { 1i32 } else { 0i32 }), // SW_SHOWNORMAL / SW_HIDE
+            )
+        })();
+        if init {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
 /// Explorer's "Scan with disktree" entries, for this user only (no admin
 /// needed): right-click a folder, the empty space inside a folder, or a drive.
 /// Each is (key under HKEY_CURRENT_USER, the placeholder Explorer fills in).
