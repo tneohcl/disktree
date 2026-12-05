@@ -251,6 +251,13 @@ pub fn scan_walk(root: &str, progress: &Progress) -> Result<Tree, String> {
 /// (about 4x faster on a system drive, but alternate data streams and
 /// stale directory-entry sizes go uncounted).
 pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<Tree, String> {
+    scan_walk_opts(root, progress, streams, false)
+}
+
+/// [`scan_walk_with`]; with `ids` every file with a file ID is put in a
+/// link group under that ID, a group of one included, so a later step can
+/// match files by identity (see [`Tree::with_folder`]).
+pub fn scan_walk_opts(root: &str, progress: &Progress, streams: bool, ids: bool) -> Result<Tree, String> {
     let root = if root.ends_with('\\') { root.to_string() } else { format!("{root}\\") };
 
     // Fail early (and clearly) when the root itself is unreadable.
@@ -418,7 +425,10 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
                 if e.file_id != 0 {
                     match seen_ids.get_mut(&e.file_id) {
                         None => {
-                            seen_ids.insert(e.file_id, (idx, false));
+                            if ids {
+                                b.add_link(e.file_id, idx);
+                            }
+                            seen_ids.insert(e.file_id, (idx, ids));
                         }
                         Some((first, recorded)) => {
                             if !*recorded {

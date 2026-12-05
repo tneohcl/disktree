@@ -168,6 +168,49 @@ impl Default for Disk {
     }
 }
 
+/// The worker of [`Session::rescan_folder`]: check folder `n` of `snap` on
+/// disk, walk it, and build the tree with its new contents, with a line for
+/// the user.
+fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, progress: &Progress) -> Result<(Tree, String), String> {
+    use std::os::windows::fs::MetadataExt;
+    if let Some(why) = changed_since_scan(snap, n, root_link) {
+        return Err(why.to_string());
+    }
+    progress.set_phase("walking folders");
+    let started = Instant::now();
+    let skip = skip_streams || crate::win::is_remote(path);
+    let mut sub = crate::walk::scan_walk_opts(path, progress, !skip, true)?;
+    if sub.stats.stopped || progress.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // The walk counts a folder it could not list (or list to the end) as
+    // an error and marks it, except the folder it started from.
+    let marked = sub.nodes.iter().filter(|nd| nd.has(flags::ERROR)).count() as u64;
+    if sub.stats.errors > marked {
+        return Err("it could not be read to the end, so the scan's old contents were kept".into());
+    }
+    // The walk does not date the folder it starts from.
+    if let Ok(md) = std::fs::metadata(path) {
+        let r = sub.root as usize;
+        sub.nodes[r].mtime = md.last_write_time();
+    }
+    let volume = snap.stats.volume.as_ref().and_then(|_| crate::win::volume_info(&snap.path(snap.root)));
+    let tree = snap.with_folder(n, &sub, volume)?;
+    let r = &sub.nodes[sub.root as usize];
+    let (files, errors) = (r.t_files, sub.stats.errors);
+    let mut msg = format!(
+        "Scanned {path} again: {} file{}, {} ({:.1} s)",
+        crate::format::count(files),
+        if files == 1 { "" } else { "s" },
+        bytes(r.t_alloc),
+        started.elapsed().as_secs_f64()
+    );
+    if errors > 0 {
+        msg.push_str(&format!("; {} folder{} could not be read", crate::format::count(errors), if errors == 1 { "" } else { "s" }));
+    }
+    Ok((tree, msg))
+}
+
 /// What [`Session::poll`] applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -195,7 +238,8 @@ pub struct ScanJob {
     /// Only this folder of the current tree is scanned again (its node, and
     /// the tree's generation when it started).
     folder: Option<(u32, u64)>,
-    rx: Receiver<Result<Tree, String>>,
+    /// The new tree, and for a folder scan what to tell the user.
+    rx: Receiver<Result<(Tree, String), String>>,
 }
 
 impl ScanJob {
@@ -240,7 +284,8 @@ struct WatchJob {
 }
 
 pub struct Session {
-    tree: Option<Tree>,
+    /// Shared with a folder scan, which builds the next tree from it.
+    tree: Option<Arc<Tree>>,
     kinds: Vec<Kind>,
     generation: u64,
     scanning: Option<ScanJob>,
@@ -280,13 +325,14 @@ impl Session {
     }
 
     pub fn tree(&self) -> Option<&Tree> {
-        self.tree.as_ref()
+        self.tree.as_deref()
     }
 
     /// For reordering children (sorting). Removing items goes through
-    /// [`Session::delete`], so the session can keep its rules.
+    /// [`Session::delete`], so the session can keep its rules. (A folder
+    /// scan holds a snapshot: a change while it runs copies the tree.)
     pub fn tree_mut(&mut self) -> Option<&mut Tree> {
-        self.tree.as_mut()
+        self.tree.as_mut().map(Arc::make_mut)
     }
 
     /// Kind of every node of the current tree.
@@ -334,7 +380,7 @@ impl Session {
         std::thread::Builder::new()
             .name("scan".into())
             .spawn(move || {
-                let _ = tx.send(run(&req, &p2));
+                let _ = tx.send(run(&req, &p2).map(|t| (t, String::new())));
                 wake();
             })
             .expect("spawn scan thread");
@@ -342,7 +388,8 @@ impl Session {
         Ok(())
     }
 
-    /// Why folder `n` cannot be scanned again on its own, if it cannot.
+    /// Why folder `n` cannot be scanned again on its own, if it cannot
+    /// (from the tree alone: the disk is checked when the scan starts).
     pub fn rescan_blocked(&self, n: u32) -> Option<&'static str> {
         let t = self.tree.as_ref()?;
         let nd = t.node(n);
@@ -355,26 +402,36 @@ impl Session {
         } else if nd.has(flags::REPARSE) {
             Some("it is a link, which the scan does not follow")
         } else {
-            changed_since_scan(t, n, self.root_link)
+            None
         }
     }
 
     /// Scan folder `n` again with a directory walk and put what it finds in
-    /// place of its contents, keeping the rest of the tree. The walk reads
-    /// alternate data streams unless `skip_streams`. Stop leaves the tree as
-    /// it was.
-    pub fn rescan_folder(&mut self, n: u32, skip_streams: bool) -> Result<(), &'static str> {
-        if self.tree.is_none() {
-            return Err("nothing is scanned");
-        }
+    /// place of its contents ([`Tree::with_folder`]); the rest of the tree
+    /// is kept. All of it runs on a worker, the checks of the folder on disk
+    /// included. The walk counts alternate data streams as the tree did.
+    /// Stop leaves the tree as it was.
+    pub fn rescan_folder(&mut self, n: u32) -> Result<(), &'static str> {
+        let Some(snap) = self.tree.clone() else { return Err("nothing is scanned") };
         if let Some(why) = self.rescan_blocked(n) {
             return Err(why);
         }
-        let path = self.tree.as_ref().unwrap().path(n);
-        self.scan(ScanRequest { path, force_walk: true, skip_streams })?;
-        if let Some(s) = &mut self.scanning {
-            s.folder = Some((n, self.generation));
-        }
+        let path = snap.path(n);
+        let skip_streams = snap.stats.note.as_deref().is_some_and(|s| s.contains("alternate data streams not counted"));
+        let root_link = self.root_link;
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = bounded(1);
+        let (p2, wake, path2) = (progress.clone(), self.wake.clone(), path.clone());
+        std::thread::Builder::new()
+            .name("rescan".into())
+            .spawn(move || {
+                let _ = tx.send(rescan(&snap, n, root_link, &path2, skip_streams, &p2));
+                wake();
+            })
+            .expect("spawn scan thread");
+        // Its answer would remove an item from a tree about to be replaced.
+        self.watching = None;
+        self.scanning = Some(ScanJob { progress, started: Instant::now(), path, stopped: None, folder: Some((n, self.generation)), rx });
         Ok(())
     }
 
@@ -391,7 +448,7 @@ impl Session {
         self.kinds = node_kinds(&tree);
         self.root_link = root_link;
         self.from_file = true;
-        self.tree = Some(tree);
+        self.tree = Some(Arc::new(tree));
         self.generation += 1;
         self.watching = None;
         Ok(())
@@ -550,14 +607,23 @@ impl Session {
         {
             let s = self.scanning.take().unwrap();
             match (r, s.folder) {
-                (Ok(sub), Some((n, generation))) => self.folder_done(n, generation, &s.path, sub, s.started, &mut out),
+                // Stopped: whatever came back is not used.
+                (_, Some(_)) if s.stopped.is_some() => out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false)),
+                (Ok((tree, msg)), Some((_, generation))) => {
+                    if generation == self.generation {
+                        self.kinds = node_kinds(&tree);
+                        self.tree = Some(Arc::new(tree));
+                        self.generation += 1;
+                        out.push(Event::Refreshed(msg));
+                    }
+                }
                 (Err(e), Some(_)) if e == "cancelled" => out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false)),
-                (Err(e), Some(_)) => out.push(Event::Notice(format!("Couldn't scan {} again: {e}", s.path), true)),
-                (Ok(tree), None) => {
+                (Err(e), Some(_)) => out.push(Event::Notice(format!("Couldn't scan {} again: {e}.", s.path), true)),
+                (Ok((tree, _)), None) => {
                     self.kinds = node_kinds(&tree);
                     self.root_link = is_link(&tree.path(tree.root));
                     self.from_file = false;
-                    self.tree = Some(tree);
+                    self.tree = Some(Arc::new(tree));
                     self.generation += 1;
                     // Anything aimed at the old tree's nodes is void now.
                     self.watching = None;
@@ -687,42 +753,6 @@ fn batch_summary(b: &Batch) -> Event {
 }
 
 impl Session {
-    /// A folder scan finished: put it in the tree, unless it was stopped or
-    /// could not read the folder at all (then the old contents stay).
-    fn folder_done(&mut self, n: u32, generation: u64, path: &str, sub: Tree, started: Instant, out: &mut Vec<Event>) {
-        if generation != self.generation {
-            return;
-        }
-        if sub.stats.stopped {
-            out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false));
-            return;
-        }
-        if sub.node(sub.root).has(flags::ERROR) || (sub.stats.errors > 0 && sub.children(sub.root).is_empty()) {
-            out.push(Event::Notice(format!("Couldn't read {path}; kept what the scan found before."), true));
-            return;
-        }
-        let Some(t) = &mut self.tree else { return };
-        let (files, errors) = (sub.node(sub.root).t_files, sub.stats.errors);
-        if let Err(e) = t.graft(n, sub) {
-            out.push(Event::Notice(format!("Couldn't scan {path} again: {e}."), true));
-            return;
-        }
-        self.kinds = node_kinds(t);
-        self.generation += 1;
-        self.watching = None;
-        let mut msg = format!(
-            "Scanned {path} again: {} file{}, {} ({:.1} s)",
-            crate::format::count(files),
-            if files == 1 { "" } else { "s" },
-            bytes(t.node(n).t_alloc),
-            started.elapsed().as_secs_f64()
-        );
-        if errors > 0 {
-            msg.push_str(&format!("; {} folder{} could not be read", crate::format::count(errors), if errors == 1 { "" } else { "s" }));
-        }
-        out.push(Event::Refreshed(msg));
-    }
-
     fn watch_done(&mut self, w: WatchJob, found: Probe, out: &mut Vec<Event>) {
         match found {
             Probe::Missing if w.verb == "delete" => {
@@ -744,7 +774,7 @@ impl Session {
     /// Take `n` out of the tree. Returns how many hard links elsewhere took
     /// over its bytes.
     fn remove(&mut self, n: u32, out: &mut Vec<Event>) -> u32 {
-        let Some(t) = &mut self.tree else { return 0 };
+        let Some(t) = self.tree.as_mut().map(Arc::make_mut) else { return 0 };
         let Some(r) = t.remove_item(n) else { return 0 };
         out.push(Event::Removed);
         r.promoted

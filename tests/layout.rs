@@ -40,6 +40,9 @@ fn a_missing_or_damaged_file_means_the_defaults() {
     assert_eq!(l.placement, None, "half a window position is no position");
     assert_eq!(l.sort, Layout::default().sort);
     assert_eq!(l.map_share, 0.9, "out-of-range shares are clamped");
+    // A tab between search terms stays a separator.
+    let s = Layout { search: "*.mov\t>1GB".into(), ..Layout::default() };
+    assert_eq!(Layout::parse(&s.to_text()).search, "*.mov >1GB");
 }
 
 /// Clicking rows (the mouse held down for a few frames, like a real click)

@@ -969,7 +969,7 @@ impl DiskTreeApp {
             self.target = t.path(t.root);
             return self.start_scan();
         }
-        match self.session.rescan_folder(dir, self.quick_walk) {
+        match self.session.rescan_folder(dir) {
             Ok(()) => {
                 self.error = None;
                 self.notice = None;

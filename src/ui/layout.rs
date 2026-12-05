@@ -107,7 +107,7 @@ impl Layout {
             let Some((k, v)) = line.split_once('=') else { continue };
             if k.trim() == "search" {
                 // Kept as typed, spaces included.
-                l.search = v.chars().filter(|c| !c.is_control()).take(1000).collect();
+                l.search = v.chars().map(|c| if c.is_control() { ' ' } else { c }).take(1000).collect();
                 continue;
             }
             let (k, v) = (k.trim(), v.trim());
@@ -173,8 +173,9 @@ impl Layout {
         if !walk.is_empty() {
             s += &format!("walk={}\n", walk.join(","));
         }
-        let search: String = self.search.chars().filter(|c| !c.is_control()).collect();
-        if !search.is_empty() {
+        // One line: a tab or line break separates terms as a space does.
+        let search: String = self.search.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if !search.trim().is_empty() {
             s += &format!("search={search}\n");
         }
         s
