@@ -152,3 +152,15 @@ fn the_desktop_explorer_starts_programs_for_us() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn a_drive_that_does_not_answer_says_why() {
+    use disktree::win::drive_problem;
+    use windows::core::{Error, HRESULT};
+    let e = |c: u32| Error::from_hresult(HRESULT(c as i32));
+    assert_eq!(drive_problem(&e(0x8031_0000)), "locked by BitLocker");
+    assert_eq!(drive_problem(&e(0x8007_0005)), "access denied");
+    assert_eq!(drive_problem(&e(0x8007_0015)), "not ready (no disk?)");
+    assert_eq!(drive_problem(&e(0x8007_0043)), "not connected");
+    assert_eq!(drive_problem(&e(0x8007_001F)), "not responding");
+}

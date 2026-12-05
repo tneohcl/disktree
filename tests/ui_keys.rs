@@ -117,12 +117,19 @@ fn shift_delete_removes_permanently_after_confirming() {
     assert_eq!(sel(&h), format!("{root}\\"), "selection moves to the parent");
 }
 
+/// Click the tree's own row for `label` (the leftmost; the side lists show
+/// names too).
+fn click_in_tree(h: &mut Harness<'static, DiskTreeApp>, label: &str) {
+    h.get_all_by_label(label).min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x)).unwrap().click();
+    h.run_steps(2);
+}
+
 #[test]
 fn clicking_a_row_then_arrows_still_work() {
     let d = fixture();
     let root = d.path().to_str().unwrap().to_string();
     let mut h = app(&root);
-    h.get_all_by_label("loose.dat").next().unwrap().click();
+    click_in_tree(&mut h, "loose.dat");
     h.run_steps(2);
     assert_eq!(sel(&h), format!("{root}\\loose.dat"));
     key(&mut h, Key::ArrowUp, Modifiers::NONE);
@@ -332,4 +339,58 @@ fn a_bad_query_says_why() {
     h.run_steps(1);
     key(&mut h, Key::Enter, Modifiers::NONE);
     assert!(h.query_by_label_contains("not a size unit").is_some());
+}
+
+#[test]
+fn f5_keeps_open_folders_and_the_selection() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    key(&mut h, Key::ArrowRight, Modifiers::NONE); // open big
+    key(&mut h, Key::ArrowRight, Modifiers::NONE); // into it
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    fs::write(d.path().join("big").join("three.bin"), vec![5u8; 10]).unwrap();
+    key(&mut h, Key::F5, Modifiers::NONE);
+    wait(&mut h);
+    assert_eq!(files(&h), 5, "it really scanned again");
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "same item selected");
+    assert_eq!(h.get_all_by_label("three.bin").count(), 2, "big is still open (in the tree, and in Largest)");
+    // Gone since the scan: the selection falls back to the top.
+    fs::remove_file(d.path().join("big").join("two.bin")).unwrap();
+    key(&mut h, Key::F5, Modifiers::NONE);
+    wait(&mut h);
+    assert_eq!(sel(&h), format!("{root}\\"));
+}
+
+#[test]
+fn arrows_follow_the_largest_list_after_a_click_in_it() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let mut h = app(&root);
+    h.get_all_by_label("two.bin").last().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    key(&mut h, Key::Home, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\big\\one.bin"), "the list's first, not the tree's top");
+    key(&mut h, Key::End, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\small\\s.txt"), "the list's last");
+    key(&mut h, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\loose.dat"));
+    // A click in the tree hands the arrows back to the tree.
+    click_in_tree(&mut h, "big");
+    key(&mut h, Key::Home, Modifiers::NONE);
+    assert_eq!(sel(&h), format!("{root}\\"));
+}
+
+#[test]
+fn a_file_type_lists_its_files() {
+    let d = fixture();
+    let mut h = app(d.path().to_str().unwrap());
+    h.get_by_label("By file type").click();
+    h.run_steps(2);
+    h.get_by_label(".bin").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("2 items").is_some(), "Search shows the two .bin files");
 }

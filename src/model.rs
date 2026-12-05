@@ -351,6 +351,25 @@ impl Tree {
         v
     }
 
+    /// Names from below the root down to `i` (empty for the root): a way to
+    /// find the same item again in a later scan of the same place.
+    pub fn names_below_root(&self, i: u32) -> Vec<String> {
+        self.ancestry(i).iter().skip(1).map(|&n| self.name(n).to_string()).collect()
+    }
+
+    /// The item reached from the root through `names` (as
+    /// [`Tree::names_below_root`] gave them), if it is still there. Names
+    /// compare as Windows does, ignoring case.
+    pub fn find_below_root(&self, names: &[String]) -> Option<u32> {
+        let mut cur = self.root;
+        for want in names {
+            cur = *self.children(cur).iter().find(|&&c| {
+                !self.nodes[c as usize].has(flags::DELETED) && self.name(c).to_lowercase() == want.to_lowercase()
+            })?;
+        }
+        Some(cur)
+    }
+
     /// The `n` largest files (counted links only), largest first.
     pub fn largest_files(&self, n: usize, by_alloc: bool) -> Vec<u32> {
         let key = |i: &u32| {

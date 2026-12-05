@@ -81,6 +81,22 @@ pub struct DriveInfo {
     /// Capacity and free space; `None` when the drive did not answer
     /// (for example a disconnected network share).
     pub info: Option<VolumeInfo>,
+    /// Why `info` is missing, in a few words ("locked by BitLocker").
+    pub problem: String,
+}
+
+/// A few words for why a drive did not answer, from the Windows error.
+pub fn drive_problem(e: &windows::core::Error) -> String {
+    let code = e.code().0 as u32;
+    // Win32 errors arrive as 0x8007xxxx; BitLocker's own as 0x8031xxxx.
+    let win32 = if code & 0xFFFF_0000 == 0x8007_0000 { code & 0xFFFF } else { code };
+    match win32 {
+        0x8031_0000 => "locked by BitLocker".into(),
+        5 => "access denied".into(),
+        21 => "not ready (no disk?)".into(),
+        53 | 64 | 67 | 1201 | 1222 | 1231 | 1232 => "not connected".into(),
+        _ => "not responding".into(),
+    }
 }
 
 /// Fixed and network drives (removable ones too when `removable`), with
@@ -103,8 +119,15 @@ pub fn list_drives(removable: bool) -> Vec<DriveInfo> {
             _ => continue,
         };
         let remote = if kind == DriveKind::Network { unc_of(&root) } else { None };
-        let info = volume_info(&root);
-        out.push(DriveInfo { label: volume_label(&root), root, kind, remote, info });
+        let (info, problem) = match volume_status(&root) {
+            Ok(v) => (Some(v), String::new()),
+            Err(e) => (None, drive_problem(&e)),
+        };
+        // An empty card reader or USB slot has no volume: leave it out.
+        if kind == DriveKind::Removable && info.is_none() {
+            continue;
+        }
+        out.push(DriveInfo { label: volume_label(&root), root, kind, remote, info, problem });
     }
     out
 }
@@ -174,12 +197,17 @@ pub fn fixed_drives() -> Vec<String> {
 /// Capacity, free space, cluster size and file system of the volume at `root`
 /// (e.g. `C:\`).
 pub fn volume_info(root: &str) -> Option<VolumeInfo> {
+    volume_status(root).ok()
+}
+
+/// [`volume_info`], with the Windows error when the volume did not answer.
+pub fn volume_status(root: &str) -> windows::core::Result<VolumeInfo> {
     let w = wide(root);
     let p = PCWSTR(w.as_ptr());
     let mut avail = 0u64;
     let mut total = 0u64;
     let mut free = 0u64;
-    unsafe { GetDiskFreeSpaceExW(p, Some(&mut avail), Some(&mut total), Some(&mut free)) }.ok()?;
+    unsafe { GetDiskFreeSpaceExW(p, Some(&mut avail), Some(&mut total), Some(&mut free)) }?;
     let (mut spc, mut bps, mut fc, mut tc) = (0u32, 0u32, 0u32, 0u32);
     let cluster = if unsafe { GetDiskFreeSpaceW(p, Some(&mut spc), Some(&mut bps), Some(&mut fc), Some(&mut tc)) }
         .is_ok()
@@ -195,7 +223,7 @@ pub fn volume_info(root: &str) -> Option<VolumeInfo> {
     } else {
         String::new()
     };
-    Some(VolumeInfo { total, free, cluster, fs })
+    Ok(VolumeInfo { total, free, cluster, fs })
 }
 
 /// Show `path` selected in an Explorer window. Read-only: Explorer just opens.

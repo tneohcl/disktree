@@ -113,6 +113,13 @@ pub struct DiskTreeApp {
     error: Option<String>,
 
     expanded: HashSet<u32>,
+    /// Where the user was when a rescan of the same place started (open
+    /// folders, selection, map focus, by name), to put them back after it.
+    keep_place: Option<Place>,
+    /// The arrow keys move through the side list (Largest or Search) the
+    /// user last clicked in, not the tree; and the row to scroll that list to.
+    nav_list: bool,
+    list_scroll: Option<usize>,
     rows: Vec<(u32, u16)>,
     rows_dirty: bool,
     sort: SortCol,
@@ -155,6 +162,14 @@ pub struct DiskTreeApp {
     maximized: bool,
 }
 
+/// Open folders, selection and map focus by name, to restore after a rescan.
+struct Place {
+    root: String,
+    expanded: Vec<Vec<String>>,
+    selected: Option<Vec<String>>,
+    focus: Vec<String>,
+}
+
 impl DiskTreeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<String>) -> Self {
         Self::with_disk(cc, initial, Disk::default())
@@ -191,6 +206,9 @@ impl DiskTreeApp {
             explorer_menu: win::explorer_menu(),
             error: None,
             expanded: HashSet::new(),
+            keep_place: None,
+            nav_list: false,
+            list_scroll: None,
             rows: Vec::new(),
             rows_dirty: true,
             sort: SortCol::Alloc,
@@ -354,7 +372,7 @@ impl DiskTreeApp {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx2 = ctx.clone();
         let _ = std::thread::Builder::new().name("drives".into()).spawn(move || {
-            let _ = tx.send(win::list_drives(false));
+            let _ = tx.send(win::list_drives(true));
             ctx2.request_repaint();
         });
         self.drives_rx = Some(rx);
@@ -442,6 +460,43 @@ impl DiskTreeApp {
                 self.notice = Some((format!("Copied: {path}"), false));
                 ctx.copy_text(path);
                 return;
+            }
+        }
+        // After a click in Largest or Search, the arrows walk that list in
+        // its own order; the other keys still act on the selected item.
+        if self.nav_list {
+            let list: &[u32] = match (self.side, &self.search.found) {
+                (SideTab::Largest, _) => &self.largest,
+                (SideTab::Search, Some(Ok(f))) => &f.items,
+                _ => &[],
+            };
+            match list.iter().position(|&n| n == self.selected) {
+                Some(cur) => {
+                    let last = list.len() - 1;
+                    let page = self.tree_page;
+                    let go = if k(M::NONE, Key::ArrowDown) {
+                        Some((cur + 1).min(last))
+                    } else if k(M::NONE, Key::ArrowUp) {
+                        Some(cur.saturating_sub(1))
+                    } else if k(M::NONE, Key::PageDown) {
+                        Some((cur + page).min(last))
+                    } else if k(M::NONE, Key::PageUp) {
+                        Some(cur.saturating_sub(page))
+                    } else if k(M::NONE, Key::Home) {
+                        Some(0)
+                    } else if k(M::NONE, Key::End) {
+                        Some(last)
+                    } else {
+                        None
+                    };
+                    if let Some(i) = go {
+                        let n = list[i];
+                        self.select(n);
+                        self.set_focus(n);
+                        self.list_scroll = Some(i);
+                    }
+                }
+                None => self.nav_list = false,
             }
         }
         let cur = self.rows.iter().position(|r| r.0 == self.selected).unwrap_or(0);
@@ -696,6 +751,12 @@ impl DiskTreeApp {
                 self.error = None;
                 self.notice = None;
                 self.hide_gap = false;
+                self.keep_place = self.session.tree().map(|t| Place {
+                    root: t.path(t.root),
+                    expanded: self.expanded.iter().filter(|&&n| n != t.root).map(|&n| t.names_below_root(n)).collect(),
+                    selected: (self.selected != NONE).then(|| t.names_below_root(self.selected)),
+                    focus: t.names_below_root(self.focus),
+                });
             }
             Err(why) => self.notice = Some((why.into(), true)),
         }
@@ -717,6 +778,16 @@ impl DiskTreeApp {
         self.expanded.insert(tree.root);
         self.selected = tree.root;
         self.focus = tree.root;
+        // A rescan of the same place (F5) keeps the user where they were, as
+        // far as those items still exist.
+        if let Some(p) = self.keep_place.take().filter(|p| p.root.eq_ignore_ascii_case(&tree.path(tree.root))) {
+            self.expanded.extend(p.expanded.iter().filter_map(|names| tree.find_below_root(names)));
+            if let Some(n) = p.selected.and_then(|names| tree.find_below_root(&names)) {
+                self.selected = n;
+                self.scroll_to_selected = true;
+            }
+            self.focus = tree.find_below_root(&p.focus).filter(|&n| tree.node(n).is_dir()).unwrap_or(tree.root);
+        }
         self.tiles.clear();
         self.tiles_key = (NONE, [0; 4], false);
         // Anything aimed at the old tree's nodes is void now.
@@ -751,7 +822,7 @@ impl DiskTreeApp {
         if win::relaunch_as_admin(&[&self.target]) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            self.error = Some("Administrator restart was cancelled; still running without admin rights.".into());
+            self.notice = Some(("Administrator restart was cancelled; still running without admin rights.".into(), true));
         }
     }
 
@@ -760,7 +831,7 @@ impl DiskTreeApp {
     fn run_as_user(&mut self, ctx: &egui::Context) {
         match win::relaunch_as_user(&[&self.target]) {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(e) => self.error = Some(format!("Couldn't restart without administrator rights: {e}")),
+            Err(e) => self.notice = Some((format!("Couldn't restart without administrator rights: {e}"), true)),
         }
     }
 
@@ -994,6 +1065,10 @@ impl DiskTreeApp {
                         });
                         self.explorer_menu = win::explorer_menu();
                     }
+                    ui.separator();
+                    ui.label(RichText::new(concat!("disktree ", env!("CARGO_PKG_VERSION"))).small().color(pal().text_dim)).on_hover_text(
+                        "Read-only disk space analyser. If it ever crashes, the details are in\n%APPDATA%\\disktree\\crash.log",
+                    );
                 });
                 if self.elevated {
                     // The badge is also the way back: a click opens one item.
@@ -1531,6 +1606,7 @@ impl DiskTreeApp {
             self.rows_dirty = true;
         }
         if let Some(n) = clicked {
+            self.nav_list = false;
             self.selected = n;
             self.set_focus_if_outside(n);
         }
@@ -1764,10 +1840,12 @@ impl DiskTreeApp {
                 match h.kind {
                     TileKind::File | TileKind::Dir => {
                         self.picked = None;
+                        self.nav_list = false;
                         self.select(h.node);
                     }
                     _ => {
                         // Aggregates have no path of their own: select their folder.
+                        self.nav_list = false;
                         self.select(h.node);
                         self.picked = Some(h);
                     }
@@ -1815,12 +1893,16 @@ impl DiskTreeApp {
 
     /// A list of items, largest first (Largest files, search results).
     /// Returns the item clicked and the item right-clicked.
-    fn item_table(&self, ui: &mut egui::Ui, id: &str, items: &[u32]) -> (Option<u32>, Option<u32>) {
+    fn item_table(&self, ui: &mut egui::Ui, id: &str, items: &[u32], scroll_to: Option<usize>) -> (Option<u32>, Option<u32>) {
         let Some(t) = self.session.tree() else { return (None, None) };
         let mut pick = None;
         let mut menu = None;
         let native = self.hwnd.is_some();
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui);
+        if let Some(i) = scroll_to {
+            table = table.scroll_to_row(i, None);
+        }
+        table
             .id_salt(id)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(Align::Center))
@@ -1900,6 +1982,7 @@ impl DiskTreeApp {
             self.menu_req = menu;
         }
         if let Some(n) = pick {
+            self.nav_list = true;
             self.select(n);
             self.set_focus(n);
         }
@@ -1956,8 +2039,9 @@ impl DiskTreeApp {
                     self.save_csv(true);
                     return;
                 }
+                let scroll = self.list_scroll.take();
                 let Some(Ok(found)) = &self.search.found else { return };
-                let (pick, menu) = self.item_table(ui, "search_results", &found.items);
+                let (pick, menu) = self.item_table(ui, "search_results", &found.items, scroll);
                 self.after_item_click(pick, menu);
             }
         }
@@ -1978,14 +2062,17 @@ impl DiskTreeApp {
         match self.side {
             SideTab::Search => {}
             SideTab::Largest => {
-                let (pick, menu) = self.item_table(ui, "largest", &self.largest);
+                let scroll = self.list_scroll.take();
+                let (pick, menu) = self.item_table(ui, "largest", &self.largest, scroll);
                 self.after_item_click(pick, menu);
             }
             SideTab::Types => {
                 let total = t.node(t.root).t_alloc.max(1);
+                let mut open_ext: Option<String> = None;
                 TableBuilder::new(ui)
                     .id_salt("types")
                     .striped(true)
+                    .sense(Sense::click())
                     .cell_layout(egui::Layout::left_to_right(Align::Center))
                     .column(Column::initial(90.0).clip(true))
                     .column(Column::initial(80.0))
@@ -2022,6 +2109,14 @@ impl DiskTreeApp {
                             row.col(|ui| right(ui, &bytes(s.alloc)));
                             row.col(|ui| right(ui, &format!("{:.1}", percent(s.alloc, total))));
                             row.col(|ui| right(ui, &count(s.files)));
+                            // An extension a search word can say exactly (no spaces or wildcards).
+                            let plain = |e: &str| !e.contains(|c: char| c.is_whitespace() || matches!(c, ';' | '*' | '?'));
+                            if s.ext != 0 && plain(&t.exts[s.ext as usize]) {
+                                let r = row.response().on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("List these files on the Search tab.");
+                                if r.clicked() {
+                                    open_ext = Some(t.exts[s.ext as usize].clone());
+                                }
+                            }
                         });
                     });
                 ui.separator();
@@ -2032,6 +2127,11 @@ impl DiskTreeApp {
                         ui.label(RichText::new(k.label()).small());
                     }
                 });
+                if let Some(ext) = open_ext {
+                    self.search.text = format!("*.{ext}");
+                    self.side = SideTab::Search;
+                    self.run_search();
+                }
             }
         }
     }
@@ -2493,7 +2593,7 @@ fn drive_card(ui: &mut egui::Ui, d: &win::DriveInfo) -> egui::Response {
             p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, format!("{:.0}%", frac * 100.0), small, pal().text_dim);
         }
         _ => {
-            p.text(Pos2::new(tx, r.max.y), egui::Align2::LEFT_BOTTOM, "not responding", small, pal().bad);
+            p.text(Pos2::new(tx, r.max.y), egui::Align2::LEFT_BOTTOM, d.problem.as_str(), small, pal().bad);
         }
     }
     resp
@@ -2542,7 +2642,7 @@ fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Res
             p.text(r.right_top(), egui::Align2::RIGHT_TOP, format!("{:.0}% used", frac * 100.0), small, pal().text_dim);
         }
         _ => {
-            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, "not responding", small, pal().bad);
+            p.text(r.right_bottom(), egui::Align2::RIGHT_BOTTOM, d.problem.as_str(), small, pal().bad);
         }
     }
     resp

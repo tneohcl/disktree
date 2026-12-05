@@ -7,6 +7,7 @@
 use disktree::ui::layout::{Layout, on_a_monitor};
 
 fn main() -> eframe::Result {
+    log_crashes();
     let initial = std::env::args().nth(1);
     // Last run's window place, panes and sorting.
     let file = Layout::default_path();
@@ -26,7 +27,7 @@ fn main() -> eframe::Result {
             .with_maximized(p.maximized);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    let r = eframe::run_native(
         "disktree",
         options,
         Box::new(move |cc| {
@@ -36,5 +37,48 @@ fn main() -> eframe::Result {
                 None => app,
             }))
         }),
-    )
+    );
+    // Without a console nobody would see why the window never opened (for
+    // example no usable graphics driver): say it.
+    if let Err(e) = &r {
+        message_box(&format!("disktree could not open its window:\n\n{e}"));
+    }
+    r
+}
+
+/// The release build has no console, so a crash would leave no trace.
+/// Append what happened to `%APPDATA%\disktree\crash.log`; when the
+/// window's own thread fails, also say so on screen.
+fn log_crashes() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let text = format!(
+            "--- unix time {secs}, disktree {}, thread {thread}\n{info}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let file = std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("disktree").join("crash.log"));
+        if let Some(f) = &file {
+            use std::io::Write;
+            let _ = std::fs::create_dir_all(f.parent().unwrap());
+            if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let _ = out.write_all(text.as_bytes());
+            }
+        }
+        if thread == "main" {
+            let place = file.map(|f| f.display().to_string()).unwrap_or_default();
+            message_box(&format!("disktree stopped because of an error:\n\n{info}\n\nDetails: {place}"));
+        }
+        default(info);
+    }));
+}
+
+fn message_box(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("disktree"), MB_ICONERROR | MB_OK);
+    }
 }

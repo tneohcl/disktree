@@ -11,7 +11,7 @@ Point it at a drive and see within seconds what takes up the space.
   Items too small to draw are combined into hatched "smaller items" blocks. These exist only on screen and add up to the folder's total.
   Hover brightens a tile and outlines its folder; the selection has a cyan outline.
   Click a tile to select it, double-click to zoom in, use the breadcrumb or **Up** to zoom out.
-- **Largest files** and **By file type** lists.
+- **Largest files** and **By file type** lists. Click a file type to list its files on the Search tab.
 - **Search** (side pane, Ctrl+F): find files by name, path, size, date or type across the whole scan, largest first, with their count and total on disk. Click a result to show it in the tree and the map. Results follow deletes and rescans. Syntax (all terms must match, case ignored):
 
   | Term | Finds |
@@ -38,7 +38,7 @@ Point it at a drive and see within seconds what takes up the space.
 
 | Key | Does |
 |---|---|
-| Up / Down, Page Up / Page Down, Home / End | Move through the folder tree |
+| Up / Down, Page Up / Page Down, Home / End | Move through the folder tree; after a click in Largest files or Search results, through that list |
 | Right | Expand a folder, then step into it |
 | Left | Collapse a folder, then go to its parent |
 | Space | Expand or collapse |
@@ -49,7 +49,7 @@ Point it at a drive and see within seconds what takes up the space.
 | Ctrl+C / Ctrl+E | Copy path / show in Explorer |
 | Ctrl+F | Search |
 | Ctrl+L | Edit the path box |
-| F5 | Scan again |
+| F5 | Scan again, keeping open folders and the selection where they still exist |
 
 Windows sends Shift+Delete and Ctrl+C to the app as "cut" and "copy" commands, not as keys; disktree handles both forms.
 
@@ -166,4 +166,3 @@ Mapped drives and `\server\share` paths are scanned with the directory walk, usi
 
 ## Not done
 
-- USB / removable drives are not in the drive list (type their path instead).
