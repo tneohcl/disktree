@@ -454,3 +454,30 @@ fn a_plain_click_or_escape_unmarks() {
     assert_eq!(h.state().batch_pending(), None, "Delete without marks is the single-item dialog");
     assert!(h.state().delete_pending().is_some());
 }
+
+#[test]
+fn a_saved_scan_opens_from_the_command_line_and_stays_safe() {
+    let d = fixture();
+    let root = d.path().to_str().unwrap().to_string();
+    let p = disktree::scan::Progress::default();
+    let t = disktree::walk::scan_walk_with(&root, &p, true).unwrap();
+    let file = tempfile::tempdir().unwrap();
+    let saved = file.path().join("x.dtree");
+    t.save(fs::File::create(&saved).unwrap(), disktree::win::now_filetime()).unwrap();
+    // The disk changes after the save: the folder "small" is now a file.
+    fs::remove_dir_all(d.path().join("small")).unwrap();
+    fs::write(d.path().join("small"), b"someone else's").unwrap();
+    let s = saved.to_str().unwrap().to_string();
+    let mut h = Harness::builder().with_size([1200.0, 800.0]).build_eframe(move |cc| DiskTreeApp::new(cc, Some(s.clone())));
+    wait(&mut h);
+    assert_eq!(files(&h), t.node(t.root).t_files, "the saved scan, not a new one");
+    assert!(h.query_by_label_contains("saved scan x.dtree").is_some(), "says it is a saved scan");
+    // Deleting the saved "small" is refused: it is not what was scanned.
+    click_in_tree(&mut h, "small");
+    key(&mut h, Key::Delete, Modifiers::SHIFT);
+    h.get_by_label("Delete permanently").click();
+    h.run_steps(2);
+    wait(&mut h);
+    assert!(h.state().notice().unwrap().contains("changed"), "{:?}", h.state().notice());
+    assert_eq!(fs::read(d.path().join("small")).unwrap(), b"someone else's");
+}

@@ -254,6 +254,21 @@ impl Session {
         Ok(())
     }
 
+    /// Show a saved scan ([`Tree::load`]) in place of the current tree.
+    /// Deletes work as after a scan: each item is checked against the disk
+    /// first, so a scan that is out of date cannot delete the wrong thing.
+    pub fn open_saved(&mut self, tree: Tree) -> Result<(), &'static str> {
+        if self.is_busy() {
+            return Err("Wait for the current scan or delete to finish.");
+        }
+        self.kinds = node_kinds(&tree);
+        self.root_link = is_link(&tree.path(tree.root));
+        self.tree = Some(tree);
+        self.generation += 1;
+        self.watching = None;
+        Ok(())
+    }
+
     /// Stop the scan. A walk hands over what it read so far; a scanner
     /// stuck in a slow call is let go after [`Disk::stop_grace`] (see
     /// [`Session::poll`]), so the window is never held up by it.

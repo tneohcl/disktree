@@ -127,7 +127,8 @@ pub struct DiskTreeApp {
     /// user last clicked in, not the tree; and the row to scroll that list to.
     nav_list: bool,
     list_scroll: Option<usize>,
-    csv_job: Option<CsvJob>,
+    csv_job: Option<FileJob>,
+    opening: Option<crossbeam_channel::Receiver<Opened>>,
     /// For workers to wake the window when they finish.
     ctx: egui::Context,
     rows: Vec<(u32, u16)>,
@@ -173,12 +174,17 @@ pub struct DiskTreeApp {
 }
 
 /// A CSV file being written.
-struct CsvJob {
+/// A file being written on a worker (CSV export, saved scan).
+struct FileJob {
     file: PathBuf,
-    rows: u64,
+    /// "Saved 1,234 rows to" / "Saved the scan to".
+    done: String,
     start: Instant,
     rx: crossbeam_channel::Receiver<Result<(), String>>,
 }
+
+/// A saved scan being read: the tree, when it was saved, and the file.
+type Opened = Result<(crate::model::Tree, u64, PathBuf), String>;
 
 /// Open folders, selection and map focus by name, to restore after a rescan.
 struct Place {
@@ -231,6 +237,7 @@ impl DiskTreeApp {
             nav_list: false,
             list_scroll: None,
             csv_job: None,
+            opening: None,
             ctx: cc.egui_ctx.clone(),
             rows: Vec::new(),
             rows_dirty: true,
@@ -262,8 +269,11 @@ impl DiskTreeApp {
             maximized: false,
         };
         app.refresh_drives(&cc.egui_ctx);
-        if initial.is_some() {
-            app.start_scan();
+        match initial {
+            // `disktree.exe scan.dtree`: open the saved scan.
+            Some(p) if p.to_ascii_lowercase().ends_with(".dtree") => app.open_scan_file(PathBuf::from(p)),
+            Some(_) => app.start_scan(),
+            None => {}
         }
         app
     }
@@ -1070,26 +1080,100 @@ impl DiskTreeApp {
             _ => crate::export::write_tree(t, &mut buf),
         }
         .unwrap_or(0);
+        self.write_in_background(file, buf, format!("Saved {} rows to", count(rows)), start);
+    }
+
+    /// Write `buf` to `file` on a worker; [`Self::poll_csv`] reports it.
+    fn write_in_background(&mut self, file: PathBuf, buf: Vec<u8>, done: String, start: Instant) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx.clone();
         let target = file.clone();
-        let _ = std::thread::Builder::new().name("csv".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("save".into()).spawn(move || {
             let _ = tx.send(std::fs::write(&target, buf).map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
-        self.notice = Some((format!("Saving {} rows to {} ...", count(rows), file.display()), false));
-        self.csv_job = Some(CsvJob { file, rows, start, rx });
+        self.notice = Some((format!("Saving {} ...", file.display()), false));
+        self.csv_job = Some(FileJob { file, done, start, rx });
     }
 
-    /// Report the CSV file once it is written.
+    /// Report a file once it is written; show a saved scan once it is read.
     fn poll_csv(&mut self) {
-        let Some(job) = &self.csv_job else { return };
-        let Ok(r) = job.rx.try_recv() else { return };
-        let job = self.csv_job.take().unwrap();
-        self.notice = Some(match r {
-            Ok(()) => (format!("Saved {} rows to {} ({:.1} s)", count(job.rows), job.file.display(), job.start.elapsed().as_secs_f32()), false),
-            Err(e) => (format!("Could not save {}: {e}", job.file.display()), true),
+        if let Some(job) = &self.csv_job
+            && let Ok(r) = job.rx.try_recv()
+        {
+            let job = self.csv_job.take().unwrap();
+            self.notice = Some(match r {
+                Ok(()) => (format!("{} {} ({:.1} s)", job.done, job.file.display(), job.start.elapsed().as_secs_f32()), false),
+                Err(e) => (format!("Could not save {}: {e}", job.file.display()), true),
+            });
+        }
+        if let Some(rx) = &self.opening
+            && let Ok(r) = rx.try_recv()
+        {
+            self.opening = None;
+            match r {
+                Ok((mut tree, saved_at, file)) => {
+                    let name = file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                    let mark = format!("saved scan {name} from {}: may be out of date, F5 scans again", win::filetime_local(saved_at));
+                    tree.stats.note = Some(match tree.stats.note.take() {
+                        Some(n) => format!("{mark}; {n}"),
+                        None => mark,
+                    });
+                    let root = tree.path(tree.root);
+                    match self.session.open_saved(tree) {
+                        Ok(()) => {
+                            self.target = root;
+                            self.keep_place = None;
+                            self.error = None;
+                            self.notice = None;
+                            self.on_scanned();
+                        }
+                        Err(why) => self.notice = Some((why.into(), true)),
+                    }
+                }
+                Err(e) => self.notice = Some((e, true)),
+            }
+        }
+    }
+
+    /// Save the scan as a `.dtree` file, to open again later.
+    fn save_scan(&mut self) {
+        let Some(t) = self.session.tree() else { return };
+        let base: String = t.path(t.root).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let base = base.trim_matches('_');
+        let suggested = format!("disktree_{}.dtree", if base.is_empty() { "scan" } else { base });
+        let Some(file) = win::file_dialog(self.hwnd, Some(&suggested), "disktree scan", "dtree") else { return };
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        if let Err(e) = t.save(&mut buf, win::now_filetime()) {
+            self.notice = Some((format!("Could not save the scan: {e}"), true));
+            return;
+        }
+        self.write_in_background(file, buf, "Saved the scan to".into(), start);
+    }
+
+    /// Ask for a `.dtree` file and open it.
+    fn open_scan(&mut self) {
+        if let Some(file) = win::file_dialog(self.hwnd, None, "disktree scan", "dtree") {
+            self.open_scan_file(file);
+        }
+    }
+
+    /// Read a saved scan on a worker; [`Self::poll_csv`] shows it.
+    fn open_scan_file(&mut self, file: PathBuf) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = self.ctx.clone();
+        let _ = std::thread::Builder::new().name("open".into()).spawn(move || {
+            let r = std::fs::read(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|b| crate::model::Tree::load(&b))
+                .map(|(t, at)| (t, at, file.clone()))
+                .map_err(|e| format!("Could not open {}: {e}", file.display()));
+            let _ = tx.send(r);
+            ctx.request_repaint();
         });
+        self.notice = Some(("Opening the saved scan ...".into(), false));
+        self.opening = Some(rx);
     }
 
     fn rebuild_rows(&mut self) {
@@ -1232,6 +1316,21 @@ impl DiskTreeApp {
                             Err(e) => (format!("Explorer menu: {e}"), true),
                         });
                         self.explorer_menu = win::explorer_menu();
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Scan file").font(FontId::new(13.0, icons::semibold())));
+                    let idle = !self.session.is_busy();
+                    if ui
+                        .add_enabled(idle && self.session.tree().is_some(), egui::Button::new("Save this scan..."))
+                        .on_hover_text("Keep this scan in a .dtree file, to open again later without scanning\n(useful after a long scan of a network share).")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.save_scan();
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Open a saved scan...")).on_hover_text("Show a scan saved earlier. F5 scans that place again.").clicked() {
+                        ui.close();
+                        self.open_scan();
                     }
                     ui.separator();
                     ui.label(RichText::new(concat!("disktree ", env!("CARGO_PKG_VERSION"))).small().color(pal().text_dim)).on_hover_text(

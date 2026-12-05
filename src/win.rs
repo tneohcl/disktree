@@ -462,6 +462,12 @@ pub fn set_explorer_menu(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Now, as a FILETIME (100 ns ticks since 1601 UTC).
+pub fn now_filetime() -> u64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    unix.as_nanos() as u64 / 100 + 116_444_736_000_000_000
+}
+
 /// FILETIME (100 ns ticks since 1601 UTC) to a local "YYYY-MM-DD HH:MM" string.
 pub fn filetime_local(ft: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -499,21 +505,37 @@ pub fn local_midnight(y: i32, m: u32, d: u32) -> Option<u64> {
 
 /// Windows' Save As dialog for a CSV file. `None` when cancelled.
 pub fn save_csv_dialog(owner: Option<isize>, suggested: &str) -> Option<std::path::PathBuf> {
+    file_dialog(owner, Some(suggested), "CSV (comma separated)", "csv")
+}
+
+/// Windows' Save As (`suggested` given) or Open dialog for one kind of
+/// file. `None` when cancelled.
+pub fn file_dialog(owner: Option<isize>, suggested: Option<&str>, kind: &str, ext: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileDialog, SIGDN_FILESYSPATH,
+    };
     unsafe {
         // Already initialised on the window's thread: the result is ignored.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (name, spec) = (HSTRING::from("CSV (comma separated)"), HSTRING::from("*.csv"));
+        let dlg: IFileDialog = match suggested {
+            Some(_) => CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?,
+            None => CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?,
+        };
+        let (name, spec) = (HSTRING::from(kind), HSTRING::from(format!("*.{ext}")));
         let filters = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
         dlg.SetFileTypes(&filters).ok()?;
-        dlg.SetDefaultExtension(&HSTRING::from("csv")).ok()?;
-        dlg.SetFileName(&HSTRING::from(suggested)).ok()?;
+        dlg.SetDefaultExtension(&HSTRING::from(ext)).ok()?;
         let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+        match suggested {
+            Some(s) => {
+                dlg.SetFileName(&HSTRING::from(s)).ok()?;
+                dlg.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+            }
+            None => dlg.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST).ok()?,
+        }
         dlg.Show(owner.map(|h| HWND(h as *mut _))).ok()?;
         let item = dlg.GetResult().ok()?;
         let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
