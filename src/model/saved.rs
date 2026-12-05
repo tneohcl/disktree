@@ -177,6 +177,7 @@ fn well_formed(t: &Tree) -> bool {
     if rn.parent != NONE || !rn.is_dir() {
         return false;
     }
+    let mut units = vec![0u32; n]; // each name's length in UTF-16 units
     for (i, nd) in t.nodes.iter().enumerate() {
         let (off, len) = (nd.name_off as usize, nd.name_len as usize);
         let kids_end = nd.children_start as u64 + nd.children_len as u64;
@@ -184,10 +185,12 @@ fn well_formed(t: &Tree) -> bool {
         if kids_end > t.children.len() as u64
             || (nd.parent != NONE && nd.parent as usize >= n)
             || nd.ext as usize >= t.exts.len()
-            || (i != root && !plain_name(name))
+            || (!nd.is_dir() && nd.children_len != 0)
+            || !(if i == root { root_name(name) } else { plain_name(name) })
         {
             return false;
         }
+        units[i] = name.encode_utf16().count().min(MAX_PATH_UNITS + 1) as u32;
     }
     if t.link_of.keys().chain(t.links.values().flatten()).any(|&c| c as usize >= n) {
         return false;
@@ -228,6 +231,29 @@ fn well_formed(t: &Tree) -> bool {
             state[x] = 2;
         }
     }
+    // No path longer than Windows allows (a short file can otherwise
+    // describe paths of gigabytes: deep folders sharing one long name).
+    let mut path_len = vec![u32::MAX; n];
+    for start in 0..n {
+        let mut chain = Vec::new();
+        let mut c = start;
+        while path_len[c] == u32::MAX {
+            chain.push(c);
+            let p = t.nodes[c].parent;
+            if p == NONE {
+                break;
+            }
+            c = p as usize;
+        }
+        let mut len = if path_len[c] == u32::MAX { 0 } else { path_len[c] as usize };
+        for &x in chain.iter().rev() {
+            len += units[x] as usize + usize::from(t.nodes[x].parent != NONE);
+            if len > MAX_PATH_UNITS {
+                return false;
+            }
+            path_len[x] = len as u32;
+        }
+    }
     // Everything not deleted is in the root's tree.
     let mut reached = vec![false; n];
     let mut stack = vec![t.root];
@@ -238,10 +264,33 @@ fn well_formed(t: &Tree) -> bool {
     t.nodes.iter().enumerate().all(|(i, nd)| reached[i] || nd.has(flags::DELETED))
 }
 
+/// The longest path Windows takes, in UTF-16 units.
+const MAX_PATH_UNITS: usize = 32_767;
+
 /// One part of a path: not empty, not `.` or `..`, no separator, drive or
-/// stream colon, or NUL.
+/// stream colon, or NUL. (Names Windows would read as another name, such as
+/// a trailing dot, can be real on NTFS; deletes check those, see
+/// [`crate::session::changed_since_scan`].)
 fn plain_name(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', ':', '\u{5c}', '\u{0}'])
+}
+
+/// A scanned folder as the scanner names it: `C:\`, `C:\a\b` or
+/// `\\server\share\a` (a trailing `\` allowed), each part a [`plain_name`].
+fn root_name(s: &str) -> bool {
+    let s = if s.len() > 3 { s.strip_suffix('\\').unwrap_or(s) } else { s };
+    let b = s.as_bytes();
+    let rest = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        if s.len() == 3 {
+            return true;
+        }
+        &s[3..]
+    } else if let Some(r) = s.strip_prefix("\\\\") {
+        r
+    } else {
+        return false;
+    };
+    rest.split('\\').all(plain_name)
 }
 
 fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
@@ -383,6 +432,44 @@ mod tests {
             t.nodes[f].name_off = off;
             t.nodes[f].name_len = bad.len() as u32;
             assert!(reload(&t).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_contents_is_refused() {
+        // A "file" holding items would hide them from the system-file check.
+        let mut t = small();
+        let a = named(&t, "a");
+        let f = named(&t, "f");
+        t.nodes[a].flags &= !flags::DIR;
+        assert!(reload(&t).is_err());
+        assert_eq!(t.nodes[f].children_len, 0);
+    }
+
+    #[test]
+    fn paths_longer_than_windows_allows_are_refused() {
+        // 2,000 folders deep, each named with 20 characters: 42,000 units.
+        let mut b = TreeBuilder::new("X:\\");
+        let mut p = 0;
+        for _ in 0..2000 {
+            p = b.add(p, "aaaaaaaaaaaaaaaaaaaa", Entry::dir());
+        }
+        assert!(reload(&b.finish(ScanStats::default())).is_err());
+        let mut b = TreeBuilder::new("X:\\");
+        let mut p = 0;
+        for _ in 0..1000 {
+            p = b.add(p, "aaaaaaaaaaaaaaaaaaaa", Entry::dir());
+        }
+        assert!(reload(&b.finish(ScanStats::default())).is_ok(), "21,000 units is fine");
+    }
+
+    #[test]
+    fn the_root_must_be_a_full_path() {
+        for good in [r"C:\", r"C:\a\b", r"C:\a\", r"\\srv\share", r"\\srv\share\x"] {
+            assert!(root_name(good), "{good}");
+        }
+        for bad in ["", "a", "C:", "C:a", r"C:\..\x", r"C:\a\\b", r"\\srv\..", "/x"] {
+            assert!(!root_name(bad), "{bad}");
         }
     }
 

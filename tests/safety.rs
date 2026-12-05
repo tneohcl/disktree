@@ -223,3 +223,76 @@ fn a_saved_scan_catches_a_folder_replaced_by_a_junction_before_it_was_opened() {
     assert!(s.delete(keep, true).is_err());
     assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
 }
+
+/// A scan "opened from a file" that says whatever an edited file could say,
+/// for a folder on disk: `items` are (parent index, name, entry).
+fn opened(root: &std::path::Path, items: &[(u32, &str, Entry)]) -> Session {
+    let mut b = TreeBuilder::new(root.to_str().unwrap());
+    for (p, name, e) in items {
+        b.add(*p, name, *e);
+    }
+    let t = b.finish(ScanStats::default());
+    let mut s = Session::new(Disk::default(), || {});
+    s.open_saved(t, false).unwrap();
+    s
+}
+
+#[test]
+fn an_edited_saved_scan_cannot_name_a_folder_by_another_name() {
+    // "work\...\keep.txt" is "work\keep.txt" to Windows; "data." is "data".
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("keep.txt"), b"precious").unwrap();
+    fs::create_dir(d.path().join("data")).unwrap();
+    fs::write(d.path().join("data").join("f.txt"), b"precious").unwrap();
+    let mut s = opened(
+        d.path(),
+        &[(0, "...", Entry::dir()), (1, "keep.txt", Entry::file(8, 4096)), (0, "data.", Entry::dir()), (3, "f.txt", Entry::file(8, 4096))],
+    );
+    for name in ["keep.txt", "f.txt"] {
+        let n = node(&s, name);
+        assert!(s.action_blocked(n).is_some(), "{name}");
+        let why = disktree::session::unsafe_in_saved_scan(s.tree().unwrap(), n);
+        assert!(why.unwrap().contains("Windows reads differently"), "{name}");
+        assert!(s.delete(n, true).is_err());
+    }
+    assert!(d.path().join("keep.txt").exists() && d.path().join("data").join("f.txt").exists());
+}
+
+#[test]
+fn an_edited_saved_scan_cannot_go_through_a_junction() {
+    // The file marks "j" as a link it went into; on disk "j" is a junction
+    // to a folder outside the scan. A scan never goes into a link, so a
+    // saved scan must not either, whatever its flags say.
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
+    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(root.join("j")).arg(&elsewhere).output().unwrap().status.success();
+    assert!(ok);
+    let link = Entry { flags: flags::REPARSE, ..Entry::dir() };
+    let mut s = opened(&root, &[(0, "j", link), (1, "keep.txt", Entry::file(14, 4096))]);
+    let keep = node(&s, "keep.txt");
+    assert!(s.action_blocked(keep).unwrap().contains("not a plain folder"));
+    assert!(s.delete(keep, true).is_err());
+    assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
+}
+
+#[test]
+fn a_saved_scan_of_ordinary_folders_still_deletes() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("sub")).unwrap();
+    fs::write(d.path().join("sub").join("old.tmp"), b"x").unwrap();
+    let mut s = opened(d.path(), &[(0, "sub", Entry::dir()), (1, "old.tmp", Entry::file(1, 4096))]);
+    let n = node(&s, "old.tmp");
+    assert_eq!(s.action_blocked(n), None);
+    s.delete(n, true).unwrap();
+    let t0 = Instant::now();
+    while s.is_busy() {
+        s.poll();
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!d.path().join("sub").join("old.tmp").exists());
+}

@@ -521,7 +521,7 @@ impl DiskTreeApp {
                 return;
             }
             // Moving with the arrows drops the marks, as in Explorer.
-            let moves = [Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp, Key::Home, Key::End];
+            let moves = [Key::ArrowDown, Key::ArrowUp, Key::ArrowLeft, Key::ArrowRight, Key::PageDown, Key::PageUp, Key::Home, Key::End];
             if ctx.input(|i| i.modifiers.is_none() && moves.iter().any(|&m| i.key_pressed(m))) {
                 self.marked.clear();
             }
@@ -772,7 +772,7 @@ impl DiskTreeApp {
         let lower = path.to_ascii_lowercase();
         let system_area = ["\\windows", "\\program files", "\\programdata"]
             .iter()
-            .any(|p| lower.len() > 2 && lower[2..].starts_with(p));
+            .any(|p| lower.get(2..).is_some_and(|r| r.starts_with(p)));
         let mut confirm = false;
         let mut cancel = false;
         let red = pal().bad;
@@ -832,7 +832,10 @@ impl DiskTreeApp {
     fn poll_session(&mut self, ctx: &egui::Context) {
         for e in self.session.poll() {
             match e {
-                Event::Scanned => self.on_scanned(),
+                Event::Scanned => {
+                    self.saved_from = None;
+                    self.on_scanned();
+                }
                 Event::ScanFailed(e) => self.error = Some(e),
                 Event::Removed => {
                     self.marked.clear();
@@ -913,7 +916,6 @@ impl DiskTreeApp {
             Ok(()) => {
                 self.error = None;
                 self.notice = None;
-                self.saved_from = None;
                 self.hide_gap = false;
                 self.keep_place = self.session.tree().map(|t| Place {
                     root: t.path(t.root),
@@ -1120,13 +1122,24 @@ impl DiskTreeApp {
         let ctx = self.ctx.clone();
         let target = file.clone();
         let _ = std::thread::Builder::new().name("save".into()).spawn(move || {
+            // A name of our own (process and time), created new, so no
+            // other file is ever overwritten or removed by mistake.
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let mut part = target.clone().into_os_string();
-            part.push(".part");
+            part.push(format!(".{}-{stamp}.part", std::process::id()));
             let part = PathBuf::from(part);
-            let r = std::fs::write(&part, buf).and_then(|()| std::fs::rename(&part, &target));
-            if r.is_err() {
-                let _ = std::fs::remove_file(&part);
-            }
+            let r = match std::fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+                Ok(mut f) => {
+                    let r = std::io::Write::write_all(&mut f, &buf).and_then(|()| f.sync_all());
+                    drop(f);
+                    let r = r.and_then(|()| std::fs::rename(&part, &target));
+                    if r.is_err() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            };
             let _ = tx.send(r.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });

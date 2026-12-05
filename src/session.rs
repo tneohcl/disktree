@@ -49,6 +49,36 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
     None
 }
 
+/// More checks for an item of a scan opened from a file, which may have
+/// been edited to say anything: every folder on the way must be a plain
+/// folder on disk (never a link, whatever the file says), and every name in
+/// the path one Windows reads as itself (no trailing dot or space, no
+/// device name like `NUL`), so the path cannot lead somewhere else.
+pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
+    use std::os::windows::fs::MetadataExt;
+    let path = t.path(n);
+    let rest = path.strip_prefix("\\\\").or_else(|| path.get(3..)).unwrap_or("");
+    if !rest.split('\\').filter(|p| !p.is_empty()).all(windows_name) {
+        return Some("a name in its path is one Windows reads differently; rescan to delete it");
+    }
+    for a in t.ancestry(n).into_iter().filter(|&a| a != n && a != t.root) {
+        match std::fs::symlink_metadata(t.path(a)) {
+            Ok(md) if md.is_dir() && md.file_attributes() & 0x400 == 0 => {}
+            _ => return Some("a folder on its path is not a plain folder on disk; rescan to delete it"),
+        }
+    }
+    None
+}
+
+/// A name Windows takes as it is: no trailing dot or space, no wildcard or
+/// control character, not a device name (`CON`, `NUL`, `COM1`, ...).
+fn windows_name(s: &str) -> bool {
+    let base = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
+    !s.ends_with(['.', ' ']) && !s.contains(['<', '>', '"', '|', '?', '*']) && !s.chars().any(char::is_control) && !device
+}
+
 /// Whether `path` is itself a link (junction, symbolic link, mount point).
 pub fn is_link(path: &str) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -141,9 +171,8 @@ struct Batch {
     /// one being deleted.
     asked: u64,
     current: u64,
-    /// The scanned folder's size on disk before the batch: what it lost
-    /// since is what was freed, counting each hard-linked file once.
-    root_before: u64,
+    /// What the scanned folder lost with each item deleted, summed: what
+    /// was freed, counting each hard-linked file once.
     freed: u64,
     /// "name: why" for each item that was refused when its turn came.
     skipped: Vec<String>,
@@ -177,6 +206,8 @@ pub struct Session {
     disk: Disk,
     /// The scanned folder was a link when the scan finished.
     root_link: bool,
+    /// The tree was opened from a saved scan ([`Session::open_saved`]).
+    from_file: bool,
     /// Called from a worker when its result is ready (the window repaints).
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -193,6 +224,7 @@ impl Session {
             watching: None,
             disk,
             root_link: false,
+            from_file: false,
             wake: Arc::new(wake),
         }
     }
@@ -278,6 +310,7 @@ impl Session {
         }
         self.kinds = node_kinds(&tree);
         self.root_link = root_link;
+        self.from_file = true;
         self.tree = Some(tree);
         self.generation += 1;
         self.watching = None;
@@ -318,7 +351,15 @@ impl Session {
     /// item scanned ([`changed_since_scan`]): the check for anything that
     /// deletes, cuts or renames, from the app or the Windows menu.
     pub fn action_blocked(&self, n: u32) -> Option<&'static str> {
-        self.delete_blocked(n).or_else(|| changed_since_scan(self.tree.as_ref()?, n, self.root_link))
+        self.delete_blocked(n).or_else(|| self.disk_check(n))
+    }
+
+    /// Whether `n` on disk is still what was scanned; for a scan opened
+    /// from a file, which could have been edited, also
+    /// [`unsafe_in_saved_scan`].
+    fn disk_check(&self, n: u32) -> Option<&'static str> {
+        let t = self.tree.as_ref()?;
+        changed_since_scan(t, n, self.root_link).or_else(|| if self.from_file { unsafe_in_saved_scan(t, n) } else { None })
     }
 
     /// Delete `n` on a worker; [`Session::poll`] reports the outcome.
@@ -326,8 +367,10 @@ impl Session {
         if let Some(why) = self.delete_blocked(n) {
             return Err(why);
         }
-        let t = self.tree.as_ref().ok_or("nothing is scanned")?;
-        if let Some(why) = changed_since_scan(t, n, self.root_link) {
+        if self.tree.is_none() {
+            return Err("nothing is scanned");
+        }
+        if let Some(why) = self.disk_check(n) {
             return Err(why);
         }
         self.start_delete(n, permanent);
@@ -359,8 +402,7 @@ impl Session {
         }
         let t = self.tree.as_ref().ok_or("nothing is scanned")?;
         let queue = t.without_nested(items).into_iter().map(|n| (n, t.node(n).t_alloc)).collect();
-        let root_before = t.node(t.root).t_alloc;
-        self.batch = Some(Batch { queue, permanent, deleted: 0, asked: 0, current: 0, root_before, freed: 0, skipped: Vec::new(), stopped: None });
+        self.batch = Some(Batch { queue, permanent, deleted: 0, asked: 0, current: 0, freed: 0, skipped: Vec::new(), stopped: None });
         let mut out = Vec::new();
         self.next_in_batch(&mut out);
         match (self.deleting.is_some(), out.pop()) {
@@ -376,9 +418,7 @@ impl Session {
             let Some(b) = &mut self.batch else { return };
             let next = if b.stopped.is_none() { b.queue.pop_front() } else { None };
             let Some((n, size)) = next else {
-                let mut b = self.batch.take().unwrap();
-                let now = self.tree.as_ref().map(|t| t.node(t.root).t_alloc).unwrap_or(b.root_before);
-                b.freed = b.root_before.saturating_sub(now);
+                let b = self.batch.take().unwrap();
                 out.push(batch_summary(&b));
                 return;
             };
@@ -433,6 +473,7 @@ impl Session {
                 Ok(tree) => {
                     self.kinds = node_kinds(&tree);
                     self.root_link = is_link(&tree.path(tree.root));
+                    self.from_file = false;
                     self.tree = Some(tree);
                     self.generation += 1;
                     // Anything aimed at the old tree's nodes is void now.
@@ -470,10 +511,13 @@ impl Session {
 
     fn delete_done(&mut self, d: DeleteJob, r: Result<bool, String>, out: &mut Vec<Event>) {
         if self.batch.is_some() {
-            let (mut deleted, mut stopped) = (false, None);
+            let (mut deleted, mut stopped, mut freed) = (false, None, 0);
             match r {
                 Ok(true) => {
+                    let total = |s: &Self| s.tree.as_ref().map(|t| t.node(t.root).t_alloc).unwrap_or(0);
+                    let before = total(self);
                     self.remove(d.node, out);
+                    freed = before.saturating_sub(total(self));
                     deleted = true;
                 }
                 Ok(false) => stopped = Some(String::new()),
@@ -488,6 +532,7 @@ impl Session {
                 if deleted {
                     b.deleted += 1;
                     b.asked += b.current;
+                    b.freed += freed;
                 }
                 b.stopped = stopped;
             }
