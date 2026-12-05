@@ -19,7 +19,7 @@ fn real_tree() -> (tempfile::TempDir, Tree) {
 
 fn bytes_of(t: &Tree) -> Vec<u8> {
     let mut v = Vec::new();
-    t.save(&mut v, 123_456).unwrap();
+    t.save(&mut v, 123_456, false).unwrap();
     v
 }
 
@@ -32,8 +32,9 @@ fn listing(t: &Tree) -> Vec<(String, u64, u64, u8)> {
 #[test]
 fn a_saved_scan_opens_as_it_was() {
     let (_d, t) = real_tree();
-    let (u, when) = Tree::load(&bytes_of(&t)).unwrap();
-    assert_eq!(when, 123_456);
+    let s = Tree::load(&bytes_of(&t)).unwrap();
+    assert_eq!(s.saved_at, 123_456);
+    let u = s.tree;
     assert_eq!(listing(&u), listing(&t));
     assert_eq!(u.exts, t.exts);
     assert_eq!(u.stats.mode, t.stats.mode);
@@ -55,7 +56,7 @@ fn a_stopped_scan_keeps_its_note_and_volume() {
     t.stats.stopped = true;
     t.stats.note = Some("stopped before the end".into());
     t.stats.volume = Some(disktree::model::VolumeInfo { total: 100, free: 40, cluster: 4096, fs: "NTFS".into() });
-    let (u, _) = Tree::load(&bytes_of(&t)).unwrap();
+    let u = Tree::load(&bytes_of(&t)).unwrap().tree;
     assert!(u.stats.stopped);
     assert_eq!(u.stats.note.as_deref(), Some("stopped before the end"));
     assert_eq!(u.stats.volume.unwrap().used(), 60);
@@ -79,7 +80,7 @@ fn a_damaged_file_is_refused_without_a_crash() {
         let mut bad = good.clone();
         let at = (seed % bad.len() as u64) as usize;
         bad[at] ^= (seed >> 32) as u8 | 1;
-        if let Ok((u, _)) = Tree::load(&bad) {
+        if let Ok(disktree::model::Saved { tree: u, .. }) = Tree::load(&bad) {
             for i in 0..u.nodes.len() as u32 {
                 let _ = u.path(i);
                 let _ = u.ancestry(i);

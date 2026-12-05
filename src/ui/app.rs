@@ -129,6 +129,8 @@ pub struct DiskTreeApp {
     list_scroll: Option<usize>,
     csv_job: Option<FileJob>,
     opening: Option<crossbeam_channel::Receiver<Opened>>,
+    /// The tree shown is a saved scan: which, and from when.
+    saved_from: Option<String>,
     /// For workers to wake the window when they finish.
     ctx: egui::Context,
     rows: Vec<(u32, u16)>,
@@ -184,7 +186,7 @@ struct FileJob {
 }
 
 /// A saved scan being read: the tree, when it was saved, and the file.
-type Opened = Result<(crate::model::Tree, u64, PathBuf), String>;
+type Opened = Result<(crate::model::Saved, PathBuf), String>;
 
 /// Open folders, selection and map focus by name, to restore after a rescan.
 struct Place {
@@ -238,6 +240,7 @@ impl DiskTreeApp {
             list_scroll: None,
             csv_job: None,
             opening: None,
+            saved_from: None,
             ctx: cc.egui_ctx.clone(),
             rows: Vec::new(),
             rows_dirty: true,
@@ -458,14 +461,11 @@ impl DiskTreeApp {
 
     fn keyboard_events(&mut self, ctx: &egui::Context, start_mods: egui::Modifiers) {
         use egui::Modifiers as M;
-        if ctx.egui_wants_keyboard_input() || self.delete_ask.is_some() || self.batch_ask.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.delete_ask.is_some() || self.batch_ask.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let k = |m: M, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
-        if k(M::NONE, Key::F5) && self.session.scanning().is_none() {
-            self.start_scan();
-            return;
-        }
+        // These two work from a text box too (to jump between them).
         if k(M::COMMAND, Key::L) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("target_path")));
             return;
@@ -473,6 +473,13 @@ impl DiskTreeApp {
         if k(M::COMMAND, Key::F) {
             self.side = SideTab::Search;
             self.search.focus = true;
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if k(M::NONE, Key::F5) && self.session.scanning().is_none() {
+            self.start_scan();
             return;
         }
         if self.session.tree().is_none() || self.session.scanning().is_some() {
@@ -512,6 +519,11 @@ impl DiskTreeApp {
             if k(M::NONE, Key::Escape) {
                 self.marked.clear();
                 return;
+            }
+            // Moving with the arrows drops the marks, as in Explorer.
+            let moves = [Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp, Key::Home, Key::End];
+            if ctx.input(|i| i.modifiers.is_none() && moves.iter().any(|&m| i.key_pressed(m))) {
+                self.marked.clear();
             }
         }
         if self.selected != NONE {
@@ -738,9 +750,11 @@ impl DiskTreeApp {
         }
         if confirm {
             self.batch_ask = None;
-            match self.session.delete_many(&items, permanent) {
-                Ok(()) => self.marked.clear(),
-                Err(why) => self.notice = Some((why, true)),
+            // Unmark either way: a batch that was refused outright says why
+            // in the status bar, where the marked count would hide it.
+            self.marked.clear();
+            if let Err(why) = self.session.delete_many(&items, permanent) {
+                self.notice = Some((why, true));
             }
         }
     }
@@ -899,6 +913,7 @@ impl DiskTreeApp {
             Ok(()) => {
                 self.error = None;
                 self.notice = None;
+                self.saved_from = None;
                 self.hide_gap = false;
                 self.keep_place = self.session.tree().map(|t| Place {
                     root: t.path(t.root),
@@ -1064,6 +1079,9 @@ impl DiskTreeApp {
 
     /// Save the whole scan (`results` false) or the search results as CSV.
     fn save_csv(&mut self, results: bool) {
+        if self.saving() {
+            return;
+        }
         let Some(t) = self.session.tree() else { return };
         let base: String = t.path(t.root).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
         let base = base.trim_matches('_');
@@ -1083,13 +1101,33 @@ impl DiskTreeApp {
         self.write_in_background(file, buf, format!("Saved {} rows to", count(rows)), start);
     }
 
+    /// Whether a file is still being written; says so if it is. One save at
+    /// a time, so two cannot write the same file at once.
+    fn saving(&mut self) -> bool {
+        let busy = self.csv_job.is_some();
+        if busy {
+            self.notice = Some(("Wait for the last save to finish.".into(), true));
+        }
+        busy
+    }
+
     /// Write `buf` to `file` on a worker; [`Self::poll_csv`] reports it.
+    /// It goes to a temporary file first, put in place only when complete,
+    /// so a failed or cut-off save never leaves a half-written file where a
+    /// good one was.
     fn write_in_background(&mut self, file: PathBuf, buf: Vec<u8>, done: String, start: Instant) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx.clone();
         let target = file.clone();
         let _ = std::thread::Builder::new().name("save".into()).spawn(move || {
-            let _ = tx.send(std::fs::write(&target, buf).map_err(|e| e.to_string()));
+            let mut part = target.clone().into_os_string();
+            part.push(".part");
+            let part = PathBuf::from(part);
+            let r = std::fs::write(&part, buf).and_then(|()| std::fs::rename(&part, &target));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            let _ = tx.send(r.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
         self.notice = Some((format!("Saving {} ...", file.display()), false));
@@ -1112,21 +1150,18 @@ impl DiskTreeApp {
         {
             self.opening = None;
             match r {
-                Ok((mut tree, saved_at, file)) => {
+                Ok((saved, file)) => {
                     let name = file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                    let mark = format!("saved scan {name} from {}: may be out of date, F5 scans again", win::filetime_local(saved_at));
-                    tree.stats.note = Some(match tree.stats.note.take() {
-                        Some(n) => format!("{mark}; {n}"),
-                        None => mark,
-                    });
-                    let root = tree.path(tree.root);
-                    match self.session.open_saved(tree) {
+                    let mark = format!("Saved scan {name} from {}: may be out of date, F5 scans again", win::filetime_local(saved.saved_at));
+                    let root = saved.tree.path(saved.tree.root);
+                    match self.session.open_saved(saved.tree, saved.root_link) {
                         Ok(()) => {
                             self.target = root;
                             self.keep_place = None;
                             self.error = None;
                             self.notice = None;
                             self.on_scanned();
+                            self.saved_from = Some(mark);
                         }
                         Err(why) => self.notice = Some((why.into(), true)),
                     }
@@ -1138,6 +1173,9 @@ impl DiskTreeApp {
 
     /// Save the scan as a `.dtree` file, to open again later.
     fn save_scan(&mut self) {
+        if self.saving() {
+            return;
+        }
         let Some(t) = self.session.tree() else { return };
         let base: String = t.path(t.root).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
         let base = base.trim_matches('_');
@@ -1145,7 +1183,7 @@ impl DiskTreeApp {
         let Some(file) = win::file_dialog(self.hwnd, Some(&suggested), "disktree scan", "dtree") else { return };
         let start = Instant::now();
         let mut buf = Vec::new();
-        if let Err(e) = t.save(&mut buf, win::now_filetime()) {
+        if let Err(e) = t.save(&mut buf, win::now_filetime(), self.session.root_link()) {
             self.notice = Some((format!("Could not save the scan: {e}"), true));
             return;
         }
@@ -1167,7 +1205,7 @@ impl DiskTreeApp {
             let r = std::fs::read(&file)
                 .map_err(|e| e.to_string())
                 .and_then(|b| crate::model::Tree::load(&b))
-                .map(|(t, at)| (t, at, file.clone()))
+                .map(|saved| (saved, file.clone()))
                 .map_err(|e| format!("Could not open {}: {e}", file.display()));
             let _ = tx.send(r);
             ctx.request_repaint();
@@ -1410,8 +1448,9 @@ impl DiskTreeApp {
             {
                 let items = t.without_nested(&self.marked);
                 let size: u64 = items.iter().map(|&n| t.node(n).t_alloc).sum();
-                ui.colored_label(pal().accent, format!("{} marked ({size})", plural(self.marked.len(), "item"), size = bytes(size)));
-                ui.label(RichText::new("Delete: to the Recycle Bin · Shift+Delete: permanently · Esc: unmark · Ctrl+click: mark or unmark").color(pal().text_dim));
+                ui.colored_label(pal().accent, format!("{} marked ({size})", plural(self.marked.len(), "item"), size = bytes(size)))
+                    .on_hover_text("Delete: to the Recycle Bin\nShift+Delete: permanently\nCtrl+click: mark or unmark\nEsc: unmark");
+                ui.label(RichText::new("Delete to remove · Esc to unmark").color(pal().text_dim));
                 return;
             }
             if let Some((msg, bad)) = &self.notice {
@@ -1423,7 +1462,11 @@ impl DiskTreeApp {
                 ui.label("Pick a drive to scan. Scanning only reads; nothing is deleted unless you ask and confirm.");
                 return;
             };
-            // The caveat first, so a narrow window never cuts it off.
+            // The caveats first, so a narrow window never cuts them off.
+            if let Some(s) = &self.saved_from {
+                ui.colored_label(pal().warn, s);
+                ui.separator();
+            }
             if let Some(n) = &t.stats.note {
                 ui.colored_label(pal().warn, n);
                 ui.separator();
@@ -1735,7 +1778,7 @@ impl DiskTreeApp {
             body.rows(ROW_H, rows.len(), |mut row| {
                 let (n, depth) = rows[row.index()];
                 let nd = tree.node(n);
-                row.set_selected(n == selected || marked.contains(&n));
+                row.set_selected(if marked.is_empty() { n == selected } else { marked.contains(&n) });
                 let has_kids = !tree.children(n).is_empty();
                 row.col(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -2207,7 +2250,7 @@ impl DiskTreeApp {
             .body(|body| {
                 body.rows(ROW_H, items.len(), |mut row| {
                     let n = items[row.index()];
-                    row.set_selected(n == self.selected || self.marked.contains(&n));
+                    row.set_selected(if self.marked.is_empty() { n == self.selected } else { self.marked.contains(&n) });
                     row.col(|ui| right(ui, &bytes(crate::search::size_of(t.node(n)))));
                     row.col(|ui| {
                         let nd = t.node(n);

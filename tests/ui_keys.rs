@@ -463,7 +463,7 @@ fn a_saved_scan_opens_from_the_command_line_and_stays_safe() {
     let t = disktree::walk::scan_walk_with(&root, &p, true).unwrap();
     let file = tempfile::tempdir().unwrap();
     let saved = file.path().join("x.dtree");
-    t.save(fs::File::create(&saved).unwrap(), disktree::win::now_filetime()).unwrap();
+    t.save(fs::File::create(&saved).unwrap(), disktree::win::now_filetime(), false).unwrap();
     // The disk changes after the save: the folder "small" is now a file.
     fs::remove_dir_all(d.path().join("small")).unwrap();
     fs::write(d.path().join("small"), b"someone else's").unwrap();
@@ -471,7 +471,7 @@ fn a_saved_scan_opens_from_the_command_line_and_stays_safe() {
     let mut h = Harness::builder().with_size([1200.0, 800.0]).build_eframe(move |cc| DiskTreeApp::new(cc, Some(s.clone())));
     wait(&mut h);
     assert_eq!(files(&h), t.node(t.root).t_files, "the saved scan, not a new one");
-    assert!(h.query_by_label_contains("saved scan x.dtree").is_some(), "says it is a saved scan");
+    assert!(h.query_by_label_contains("Saved scan x.dtree").is_some(), "says it is a saved scan");
     // Deleting the saved "small" is refused: it is not what was scanned.
     click_in_tree(&mut h, "small");
     key(&mut h, Key::Delete, Modifiers::SHIFT);

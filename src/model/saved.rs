@@ -5,20 +5,32 @@
 //! are in memory. Loading checks every count, offset and index against the
 //! file, so a damaged or foreign file is an error, never a crash.
 
-use super::{Node, ScanMode, ScanStats, Tree, VolumeInfo};
+use super::{NONE, Node, ScanMode, ScanStats, Tree, VolumeInfo, flags};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
-const MAGIC: &[u8; 8] = b"DTREE\0\0\x01";
+const MAGIC: &[u8; 8] = b"DTREE\0\0\x02";
+
+/// A scan read back from a file.
+#[derive(Debug)]
+pub struct Saved {
+    pub tree: Tree,
+    /// When it was saved (FILETIME).
+    pub saved_at: u64,
+    /// The scanned folder was a link (junction) when it was scanned: what
+    /// the delete checks compare against, not what it is when opened.
+    pub root_link: bool,
+}
 
 impl Tree {
     /// Write this tree to `out`. `saved_at` is a FILETIME, shown when it is
-    /// opened again.
-    pub fn save(&self, out: impl Write, saved_at: u64) -> io::Result<()> {
+    /// opened again; `root_link` as in [`Saved`].
+    pub fn save(&self, out: impl Write, saved_at: u64, root_link: bool) -> io::Result<()> {
         let mut w = io::BufWriter::with_capacity(1 << 20, out);
         w.write_all(MAGIC)?;
         put_u64(&mut w, saved_at)?;
+        w.write_all(&[u8::from(root_link)])?;
         // Stats.
         let s = &self.stats;
         w.write_all(&[match s.mode {
@@ -72,13 +84,14 @@ impl Tree {
         w.flush()
     }
 
-    /// Read a tree written by [`Tree::save`], and when it was saved.
-    pub fn load(bytes: &[u8]) -> Result<(Tree, u64), String> {
+    /// Read a tree written by [`Tree::save`].
+    pub fn load(bytes: &[u8]) -> Result<Saved, String> {
         let mut r = Reader { b: bytes, at: 0 };
         if r.take(8)? != MAGIC {
             return Err("not a disktree scan file (or from another version)".into());
         }
         let saved_at = r.u64()?;
+        let root_link = r.u8()? == 1;
         let mode = match r.u8()? {
             0 => ScanMode::Mft,
             1 => ScanMode::Walk,
@@ -138,61 +151,97 @@ impl Tree {
         if r.at != bytes.len() {
             return Err("the file has extra data at the end".into());
         }
-        // Every index must point inside its array, so nothing can panic later.
-        let bad = || Err::<(Tree, u64), String>("the file is damaged".into());
-        let n = nodes.len() as u64;
-        if root >= n || exts.is_empty() {
-            return bad();
-        }
-        for nd in &nodes {
-            let name_end = nd.name_off as u64 + nd.name_len as u64;
-            let kids_end = nd.children_start as u64 + nd.children_len as u64;
-            if name_end > names.len() as u64
-                || !names.is_char_boundary(nd.name_off as usize)
-                || !names.is_char_boundary(name_end as usize)
-                || kids_end > children.len() as u64
-                || (nd.parent != super::NONE && nd.parent as u64 >= n)
-                || nd.ext as usize >= exts.len()
-            {
-                return bad();
-            }
-        }
-        if children.iter().chain(link_of.keys()).any(|&c| c as u64 >= n) {
-            return bad();
-        }
-        // No loops: every child names its parent back, and every chain of
-        // parents ends (at the root or a detached item), so walks finish.
-        for (i, nd) in nodes.iter().enumerate() {
-            let kids = &children[nd.children_start as usize..(nd.children_start + nd.children_len) as usize];
-            if kids.iter().any(|&c| nodes[c as usize].parent as usize != i) {
-                return bad();
-            }
-        }
-        let mut state = vec![0u8; nodes.len()]; // 0 not seen, 1 on the current chain, 2 ends well
-        for start in 0..nodes.len() {
-            let mut chain = Vec::new();
-            let mut c = start;
-            loop {
-                match state[c] {
-                    2 => break,
-                    1 => return bad(),
-                    _ => {}
-                }
-                state[c] = 1;
-                chain.push(c);
-                let p = nodes[c].parent;
-                if p == super::NONE || c as u64 == root {
-                    break;
-                }
-                c = p as usize;
-            }
-            for x in chain {
-                state[x] = 2;
-            }
+        if root >= nodes.len() as u64 {
+            return Err("the file is damaged".into());
         }
         let tree = Tree { nodes, names, children, exts, root: root as u32, stats, links, link_of };
-        Ok((tree, saved_at))
+        if !well_formed(&tree) {
+            return Err("the file is damaged".into());
+        }
+        Ok(Saved { tree, saved_at, root_link })
     }
+}
+
+/// Whether `t` is a tree the rest of the program can trust: every index in
+/// range, names that are single path parts, and a real tree under the root
+/// (each item listed once, under the parent it names), so every walk ends
+/// and every path stays under the scanned folder. Items outside the root's
+/// tree must be ones already deleted (taken out by [`Tree::remove_item`]).
+fn well_formed(t: &Tree) -> bool {
+    let n = t.nodes.len();
+    if t.exts.is_empty() {
+        return false;
+    }
+    let root = t.root as usize;
+    let rn = &t.nodes[root];
+    if rn.parent != NONE || !rn.is_dir() {
+        return false;
+    }
+    for (i, nd) in t.nodes.iter().enumerate() {
+        let (off, len) = (nd.name_off as usize, nd.name_len as usize);
+        let kids_end = nd.children_start as u64 + nd.children_len as u64;
+        let Some(name) = off.checked_add(len).and_then(|end| t.names.get(off..end)) else { return false };
+        if kids_end > t.children.len() as u64
+            || (nd.parent != NONE && nd.parent as usize >= n)
+            || nd.ext as usize >= t.exts.len()
+            || (i != root && !plain_name(name))
+        {
+            return false;
+        }
+    }
+    if t.link_of.keys().chain(t.links.values().flatten()).any(|&c| c as usize >= n) {
+        return false;
+    }
+    // Each item is listed at most once, under the parent it names; the
+    // root under none.
+    let mut listed = vec![false; n];
+    for (i, nd) in t.nodes.iter().enumerate() {
+        let kids = &t.children[nd.children_start as usize..(nd.children_start + nd.children_len) as usize];
+        for &c in kids {
+            let c = c as usize;
+            if c >= n || c == root || listed[c] || t.nodes[c].parent as usize != i {
+                return false;
+            }
+            listed[c] = true;
+        }
+    }
+    // Every parent chain ends (no loops, also among deleted items).
+    let mut state = vec![0u8; n]; // 0 not seen, 1 on the current chain, 2 ends well
+    for start in 0..n {
+        let mut chain = Vec::new();
+        let mut c = start;
+        loop {
+            match state[c] {
+                2 => break,
+                1 => return false,
+                _ => {}
+            }
+            state[c] = 1;
+            chain.push(c);
+            let p = t.nodes[c].parent;
+            if p == NONE {
+                break;
+            }
+            c = p as usize;
+        }
+        for x in chain {
+            state[x] = 2;
+        }
+    }
+    // Everything not deleted is in the root's tree.
+    let mut reached = vec![false; n];
+    let mut stack = vec![t.root];
+    while let Some(i) = stack.pop() {
+        reached[i as usize] = true;
+        stack.extend_from_slice(t.children(i));
+    }
+    t.nodes.iter().enumerate().all(|(i, nd)| reached[i] || nd.has(flags::DELETED))
+}
+
+/// One part of a path: not empty, not `.` or `..`, no separator, drive or
+/// stream colon, or NUL.
+fn plain_name(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', ':', '\u{5c}', '\u{0}'])
 }
 
 fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
@@ -248,5 +297,106 @@ impl Reader<'_> {
     fn string(&mut self) -> Result<String, String> {
         let n = self.count(1)?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "the file is damaged".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Entry, TreeBuilder};
+
+    /// X:\ with folder `a` holding file `f`.
+    fn small() -> Tree {
+        let mut b = TreeBuilder::new("X:\\");
+        let a = b.add(0, "a", Entry::dir());
+        b.add(a, "f", Entry::file(10, 4096));
+        b.finish(ScanStats::default())
+    }
+
+    fn reload(t: &Tree) -> Result<Saved, String> {
+        let mut v = Vec::new();
+        t.save(&mut v, 1, false).unwrap();
+        Tree::load(&v)
+    }
+
+    fn named(t: &Tree, name: &str) -> usize {
+        (0..t.nodes.len()).find(|&i| t.name(i as u32) == name).unwrap()
+    }
+
+    #[test]
+    fn a_good_tree_loads() {
+        assert!(reload(&small()).is_ok());
+    }
+
+    #[test]
+    fn a_root_that_lists_itself_is_refused() {
+        // Would loop forever in every walk down the tree.
+        let mut t = small();
+        let r = t.root as usize;
+        t.nodes[r].parent = t.root;
+        let at = t.nodes[r].children_start as usize;
+        t.children[at] = t.root;
+        assert!(reload(&t).is_err());
+        let mut t = small();
+        t.nodes[r].parent = t.root;
+        assert!(reload(&t).is_err());
+    }
+
+    #[test]
+    fn an_item_listed_twice_is_refused() {
+        // A chain of such folders makes walks take exponential time.
+        let mut t = small();
+        let a = named(&t, "a");
+        let f = named(&t, "f") as u32;
+        let start = t.children.len() as u32;
+        t.children.extend([f, f]);
+        t.nodes[a].children_start = start;
+        t.nodes[a].children_len = 2;
+        assert!(reload(&t).is_err());
+    }
+
+    #[test]
+    fn an_item_outside_the_scanned_folder_is_refused() {
+        // A file that is not under the root, with a full path as its name:
+        // it would escape the system-file protection, which works down
+        // from the root.
+        let mut t = small();
+        let f = named(&t, "f");
+        let off = t.names.len() as u32;
+        t.names.push_str("C:\\$Recycle.Bin\\x");
+        t.nodes[f].name_off = off;
+        t.nodes[f].name_len = 17;
+        assert!(reload(&t).is_err(), "a path as a name");
+        let mut t = small();
+        let a = named(&t, "a");
+        t.nodes[a].children_len = 0; // f no longer listed, not deleted
+        assert!(reload(&t).is_err(), "an unlisted item that is not deleted");
+    }
+
+    #[test]
+    fn names_must_be_single_path_parts() {
+        for bad in ["..", ".", "", "a\\b", "a/b", "a:b"] {
+            let mut t = small();
+            let f = named(&t, "f");
+            let off = t.names.len() as u32;
+            t.names.push_str(bad);
+            t.nodes[f].name_off = off;
+            t.nodes[f].name_len = bad.len() as u32;
+            assert!(reload(&t).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn deleted_items_and_the_link_flag_come_back() {
+        let mut t = small();
+        let a = named(&t, "a") as u32;
+        assert!(t.remove(a));
+        let mut v = Vec::new();
+        t.save(&mut v, 7, true).unwrap();
+        let s = Tree::load(&v).unwrap();
+        assert!(s.root_link);
+        assert_eq!(s.saved_at, 7);
+        assert!(s.tree.node(a).has(flags::DELETED));
+        assert_eq!(s.tree.children(s.tree.root).len(), 0);
     }
 }

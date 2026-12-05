@@ -133,14 +133,20 @@ pub struct ScanJob {
 
 /// Several deletes, one after another (see [`Session::delete_many`]).
 struct Batch {
-    queue: std::collections::VecDeque<u32>,
+    /// Items still to delete, each with its size on disk when confirmed.
+    queue: std::collections::VecDeque<(u32, u64)>,
     permanent: bool,
     deleted: usize,
+    /// The sizes (as confirmed) of the items deleted so far, and of the
+    /// one being deleted.
+    asked: u64,
+    current: u64,
+    /// The scanned folder's size on disk before the batch: what it lost
+    /// since is what was freed, counting each hard-linked file once.
+    root_before: u64,
     freed: u64,
     /// "name: why" for each item that was refused when its turn came.
     skipped: Vec<String>,
-    /// Hard links elsewhere kept some of the data.
-    links_kept: bool,
     /// What ended the batch early: the user cancelled, or an error.
     stopped: Option<String>,
 }
@@ -189,6 +195,12 @@ impl Session {
             root_link: false,
             wake: Arc::new(wake),
         }
+    }
+
+    /// Whether the scanned folder was a link when it was scanned (saved
+    /// with a scan, see [`Session::open_saved`]).
+    pub fn root_link(&self) -> bool {
+        self.root_link
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -257,12 +269,15 @@ impl Session {
     /// Show a saved scan ([`Tree::load`]) in place of the current tree.
     /// Deletes work as after a scan: each item is checked against the disk
     /// first, so a scan that is out of date cannot delete the wrong thing.
-    pub fn open_saved(&mut self, tree: Tree) -> Result<(), &'static str> {
+    /// `root_link`: whether the scanned folder was a link when it was
+    /// scanned (saved with it), so a folder replaced by a junction since is
+    /// caught.
+    pub fn open_saved(&mut self, tree: Tree, root_link: bool) -> Result<(), &'static str> {
         if self.is_busy() {
             return Err("Wait for the current scan or delete to finish.");
         }
         self.kinds = node_kinds(&tree);
-        self.root_link = is_link(&tree.path(tree.root));
+        self.root_link = root_link;
         self.tree = Some(tree);
         self.generation += 1;
         self.watching = None;
@@ -343,8 +358,9 @@ impl Session {
             return Err("wait for the current scan or delete to finish".into());
         }
         let t = self.tree.as_ref().ok_or("nothing is scanned")?;
-        let queue = t.without_nested(items).into();
-        self.batch = Some(Batch { queue, permanent, deleted: 0, freed: 0, skipped: Vec::new(), links_kept: false, stopped: None });
+        let queue = t.without_nested(items).into_iter().map(|n| (n, t.node(n).t_alloc)).collect();
+        let root_before = t.node(t.root).t_alloc;
+        self.batch = Some(Batch { queue, permanent, deleted: 0, asked: 0, current: 0, root_before, freed: 0, skipped: Vec::new(), stopped: None });
         let mut out = Vec::new();
         self.next_in_batch(&mut out);
         match (self.deleting.is_some(), out.pop()) {
@@ -359,14 +375,19 @@ impl Session {
         loop {
             let Some(b) = &mut self.batch else { return };
             let next = if b.stopped.is_none() { b.queue.pop_front() } else { None };
-            let Some(n) = next else {
-                let b = self.batch.take().unwrap();
+            let Some((n, size)) = next else {
+                let mut b = self.batch.take().unwrap();
+                let now = self.tree.as_ref().map(|t| t.node(t.root).t_alloc).unwrap_or(b.root_before);
+                b.freed = b.root_before.saturating_sub(now);
                 out.push(batch_summary(&b));
                 return;
             };
             let permanent = b.permanent;
             match self.action_blocked(n) {
-                None => return self.start_delete(n, permanent),
+                None => {
+                    self.batch.as_mut().unwrap().current = size;
+                    return self.start_delete(n, permanent);
+                }
                 Some(why) => {
                     let name = self.tree.as_ref().map(|t| t.name(n).to_string()).unwrap_or_default();
                     if let Some(b) = &mut self.batch {
@@ -449,11 +470,10 @@ impl Session {
 
     fn delete_done(&mut self, d: DeleteJob, r: Result<bool, String>, out: &mut Vec<Event>) {
         if self.batch.is_some() {
-            let size = self.tree.as_ref().map(|t| t.node(d.node).t_alloc).unwrap_or(0);
-            let (mut deleted, mut links, mut stopped) = (false, false, None);
+            let (mut deleted, mut stopped) = (false, None);
             match r {
                 Ok(true) => {
-                    links = self.remove(d.node, out) > 0;
+                    self.remove(d.node, out);
                     deleted = true;
                 }
                 Ok(false) => stopped = Some(String::new()),
@@ -467,9 +487,8 @@ impl Session {
             if let Some(b) = &mut self.batch {
                 if deleted {
                     b.deleted += 1;
-                    b.freed += size;
+                    b.asked += b.current;
                 }
-                b.links_kept |= links;
                 b.stopped = stopped;
             }
             return self.next_in_batch(out);
@@ -509,7 +528,9 @@ fn batch_summary(b: &Batch) -> Event {
         let how = if b.permanent { "Deleted" } else { "Moved to the Recycle Bin" };
         let items = if b.deleted == 1 { "1 item".to_string() } else { format!("{} items", b.deleted) };
         msg = format!("{how}: {items} ({})", bytes(b.freed));
-        if b.links_kept {
+        // Less freed than the items' sizes: other names of hard-linked
+        // files (not deleted) still hold that data.
+        if b.freed < b.asked {
             msg.push_str(". Other hard links still use some of this data");
         }
     } else {

@@ -197,3 +197,29 @@ fn a_walk_stopped_early_marks_the_folders_it_did_not_reach() {
         assert!(read != t.node(c).has(flags::ERROR), "a folder is either read or marked");
     }
 }
+
+#[test]
+fn a_saved_scan_catches_a_folder_replaced_by_a_junction_before_it_was_opened() {
+    // The swap happens between saving and opening: what counts is what the
+    // folder was when it was scanned (saved with the scan), not when opened.
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("work");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("keep.txt"), b"precious").unwrap();
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
+    let s = scanned(root.to_str().unwrap());
+    let mut file = Vec::new();
+    s.tree().unwrap().save(&mut file, 1, s.root_link()).unwrap();
+    fs::rename(&root, d.path().join("work_moved")).unwrap();
+    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&root).arg(&elsewhere).output().unwrap().status.success();
+    assert!(ok);
+    let saved = disktree::model::Tree::load(&file).unwrap();
+    let mut s = Session::new(Disk::default(), || {});
+    s.open_saved(saved.tree, saved.root_link).unwrap();
+    let keep = node(&s, "keep.txt");
+    assert!(s.action_blocked(keep).unwrap().contains("link"));
+    assert!(s.delete(keep, true).is_err());
+    assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
+}

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod saved;
+pub use saved::Saved;
 
 /// "No node" marker for parent / index fields.
 pub const NONE: u32 = u32::MAX;
@@ -275,10 +276,11 @@ impl Tree {
         let mut cur = parent;
         while cur != NONE {
             let a = &mut self.nodes[cur as usize];
-            a.t_size -= nd.t_size;
-            a.t_alloc -= nd.t_alloc;
-            a.t_files -= nd.t_files;
-            a.t_dirs -= dirs;
+            // Saturating: totals read from a damaged saved scan need not add up.
+            a.t_size = a.t_size.saturating_sub(nd.t_size);
+            a.t_alloc = a.t_alloc.saturating_sub(nd.t_alloc);
+            a.t_files = a.t_files.saturating_sub(nd.t_files);
+            a.t_dirs = a.t_dirs.saturating_sub(dirs);
             if cur == self.root {
                 break;
             }

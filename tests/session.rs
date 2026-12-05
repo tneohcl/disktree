@@ -345,6 +345,34 @@ mod batch {
     }
 
     #[test]
+    fn both_names_of_a_hard_linked_file_count_once() {
+        // 1 MB file with a second name: deleting both frees 1 MB, not 2,
+        // in either order, and no data is left to other links.
+        for first in ["x.bin", "y.bin"] {
+            let d = wide_fixture();
+            fs::write(d.path().join("x.bin"), vec![3u8; 1 << 20]).unwrap();
+            fs::hard_link(d.path().join("x.bin"), d.path().join("y.bin")).unwrap();
+            let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+            let other = if first == "x.bin" { "y.bin" } else { "x.bin" };
+            s.delete_many(&[node(&s, first), node(&s, other)], true).unwrap();
+            let ev = until(&mut s, |s, _| !s.is_busy());
+            let n = notices(&ev);
+            assert!(n[0].starts_with("Deleted: 2 items (1.00 MB)"), "{n:?}");
+            assert!(!n[0].contains("hard links"), "{n:?}");
+        }
+        // One name only: nothing is freed, and the summary says why.
+        let d = wide_fixture();
+        fs::write(d.path().join("x.bin"), vec![3u8; 1 << 20]).unwrap();
+        fs::hard_link(d.path().join("x.bin"), d.path().join("y.bin")).unwrap();
+        let mut s = scanned(d.path().to_str().unwrap(), Disk::default());
+        let counted = if s.tree().unwrap().node(node(&s, "x.bin")).t_alloc > 0 { "x.bin" } else { "y.bin" };
+        s.delete_many(&[node(&s, counted), node(&s, "a.tmp")], true).unwrap();
+        let ev = until(&mut s, |s, _| !s.is_busy());
+        let n = notices(&ev);
+        assert!(n[0].contains("Other hard links still use"), "{n:?}");
+    }
+
+    #[test]
     fn an_error_or_a_cancel_stops_the_rest() {
         for (answer, says) in [(Err("Access is denied".to_string()), "Stopped at"), (Ok(false), "Cancelled; 2 not deleted")] {
             let d = wide_fixture();

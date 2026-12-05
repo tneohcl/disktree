@@ -130,16 +130,16 @@ pub fn drive_letters(removable: bool) -> Vec<(String, DriveKind)> {
 }
 
 /// Ask one drive for its label, share and space. Can take seconds for a
-/// network drive. `None` for an empty card reader or USB slot.
+/// network drive. `None` for an empty card reader or USB slot (a locked or
+/// unreadable stick still shows, with why).
 pub fn probe_drive(root: String, kind: DriveKind) -> Option<DriveInfo> {
+    const NOT_READY: i32 = 0x8007_0015u32 as i32;
     let remote = if kind == DriveKind::Network { unc_of(&root) } else { None };
     let (info, problem) = match volume_status(&root) {
         Ok(v) => (Some(v), String::new()),
+        Err(e) if kind == DriveKind::Removable && e.code().0 == NOT_READY => return None,
         Err(e) => (None, drive_problem(&e)),
     };
-    if kind == DriveKind::Removable && info.is_none() {
-        return None;
-    }
     Some(DriveInfo { label: volume_label(&root), root, kind, remote, info, problem })
 }
 
