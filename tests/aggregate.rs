@@ -168,7 +168,7 @@ fn path_normalising() {
     assert!(is_drive_root("d:/"));
     assert!(!is_drive_root("C:\\x"));
     assert_eq!(normalise("c:"), "C:\\");
-    assert_eq!(normalise("d:/_DEV/"), "D:\\_DEV");
+    assert_eq!(normalise("d:/Projects/"), "D:\\Projects");
 }
 
 #[test]

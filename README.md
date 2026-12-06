@@ -100,7 +100,7 @@ Without admin rights a full-drive scan still works (C: 9 s instead of 0.9 s, E: 
 cargo build --release
 .\target\release\disktree.exe C:          # window, scans C: at start
 .\target\release\disktree-cli.exe C:      # console summary
-.\target\release\disktree-cli.exe D:\_DEV --walk --top 20
+.\target\release\disktree-cli.exe D:\Projects --walk --top 20
 .\target\release\disktree-cli.exe C: --quick       # walk without stream queries
 .\target\release\disktree-cli.exe H: --find "*.mov >10GB"            # search, largest first
 .\target\release\disktree-cli.exe H: --csv H.csv                       # every file and folder as CSV
@@ -168,7 +168,8 @@ src/bin/disktree-cli.rs
 
 ## Network drives
 
-Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, one with 180k items about 3 min, and H: (6.3 million files, 460k folders, 110 TB) 72 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
+Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, one with 180k items about 3 min, and a 110 TB share with 6.3 million files and 460k folders 72 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
 
-## Not done
+## License
 
+MIT, see [LICENSE](LICENSE).

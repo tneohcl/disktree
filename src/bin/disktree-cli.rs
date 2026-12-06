@@ -3,7 +3,7 @@
 //!
 //!   disktree-cli C:            (MFT when elevated, walk otherwise)
 //!   disktree-cli C: --walk     (force the directory walk)
-//!   disktree-cli D:\_DEV --top 20
+//!   disktree-cli D:\Projects --top 20
 //!   disktree-cli H: --find "*.mov >10GB"          (search; see `disktree::search`)
 //!   disktree-cli H: --csv H.csv                     (every file and folder as CSV)
 //!   disktree-cli H: --find "*.mov" --csv movs.csv   (only the matches)

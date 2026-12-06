@@ -1,6 +1,6 @@
 # Checks disktree's totals against what Windows reports as used space.
 # Read-only: it only scans. Run it elevated so the MFT reader is used:
-#   Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File D:\_DEV\disktree\verify.ps1'
+#   Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File <path to disktree>\verify.ps1'
 # Output: target\verify.log (and the console).
 param([string[]]$Drives = @('C:', 'D:', 'E:'), [switch]$NoPause)
 

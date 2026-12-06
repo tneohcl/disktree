@@ -69,7 +69,7 @@ fn explorer_menu_command_reaches_the_scan_as_the_clicked_folder() {
     for (clicked, want) in [
         ("C:\\", "C:\\"),
         ("H:\\", "H:\\"),
-        ("D:\\_DEV", "D:\\_DEV"),
+        ("D:\\Projects", "D:\\Projects"),
         ("D:\\My Stuff", "D:\\My Stuff"),
         ("E:\\a b\\c", "E:\\a b\\c"),
     ] {
