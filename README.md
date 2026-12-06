@@ -119,6 +119,8 @@ cargo build --release
 
 Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binaries have no runtime dependencies.
 
+`release.ps1` builds the exes for a GitHub release into `target\dist`. Rust embeds source paths, which include your user folder; the script rewrites them to neutral names and stops if any local path is left.
+
 ## Tests
 
 ```powershell
