@@ -304,3 +304,15 @@ fn a_host_drive_in_a_sandbox_is_judged_by_its_real_path() {
     let data = Mount { source: "/dev/nvme1n1p2".into(), point: "/run/host/root/mnt/data".into(), fs: "xfs".into() };
     assert_eq!(mount_kind(&data), Some(DriveKind::Fixed));
 }
+
+#[test]
+fn the_home_folder_is_listed_as_a_drive_labelled_home() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() || !std::path::Path::new(&home).is_dir() {
+        return;
+    }
+    let home = home.trim_end_matches('/').to_string();
+    assert!(disktree::win::drive_letters(false).iter().any(|(p, _)| *p == home));
+    let d = disktree::win::probe_drive(home, DriveKind::Fixed).unwrap();
+    assert_eq!(d.label, "Home");
+}
