@@ -72,7 +72,13 @@ pub fn is_drive_root(p: &str) -> bool {
 /// the current folder.
 #[cfg(unix)]
 pub fn normalise(p: &str) -> String {
-    let p = p.trim().trim_matches('"').trim_matches('\'').trim();
+    let p = p.trim();
+    // Quotes around a pasted path, not quote characters in a name.
+    let p = ['"', '\'']
+        .iter()
+        .find_map(|&q| p.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
+        .map(str::trim)
+        .unwrap_or(p);
     let p = match p.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             format!("{}{rest}", std::env::var("HOME").unwrap_or_default())

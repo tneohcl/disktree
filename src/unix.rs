@@ -11,6 +11,7 @@
 
 use crate::model::VolumeInfo;
 use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -145,7 +146,7 @@ pub fn unescape_mount(s: &str) -> String {
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|l| {
-            let mut f = l.split_whitespace();
+            let mut f = l.split(' ').filter(|f| !f.is_empty());
             let (source, point, fs) = (f.next()?, f.next()?, f.next()?);
             Some(Mount {
                 source: unescape_mount(source),
@@ -158,8 +159,8 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
 
 /// Every mount, as the kernel lists them (later mounts over earlier ones).
 pub fn mounts() -> Vec<Mount> {
-    std::fs::read_to_string("/proc/self/mounts")
-        .map(|t| parse_mounts(&t))
+    std::fs::read("/proc/self/mounts")
+        .map(|b| parse_mounts(&String::from_utf8_lossy(&b)))
         .unwrap_or_default()
 }
 
@@ -491,13 +492,53 @@ pub fn file_dialog(
     suggested.map(|_| start)
 }
 
+/// The first item below `dir` (not following links) on a device other
+/// than `dev`: a drive mounted inside it. Also an item that cannot be
+/// looked at, as nothing is known about what it is.
+pub fn mounted_inside(dir: &Path, dev: u64) -> Option<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Some(dir.to_path_buf()) };
+    for item in rd {
+        let Ok(item) = item else { return Some(dir.to_path_buf()) };
+        let p = item.path();
+        let Ok(md) = p.symlink_metadata() else { return Some(p) };
+        if md.dev() != dev {
+            return Some(p);
+        }
+        if md.is_dir()
+            && let Some(m) = mounted_inside(&p, dev)
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
 /// Delete `path` (a file, or a folder with everything in it). The caller
 /// has already asked the user. With `permanent` false it goes to the Trash;
 /// with `permanent` true it is deleted outright. A link is removed itself,
 /// never what it points to. Returns `Ok(true)` when the item is gone.
 pub fn delete_path(path: &str, permanent: bool) -> Result<bool, String> {
+    // A name that is not valid text on disk was read with a replacement
+    // character, so the path may name another item (or none): refuse.
+    if path.contains('\u{FFFD}') {
+        return Err("a name in its path is not plain text on disk, so disktree cannot be sure which item it is; use a file manager".into());
+    }
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if permanent {
+        // Deleting a folder deletes what is mounted inside it too, which
+        // the scan never looked at: refuse.
+        let parent_dev = Path::new(path.trim_end_matches('/'))
+            .parent()
+            .and_then(|p| std::fs::symlink_metadata(p).ok())
+            .map(|m| m.dev());
+        if parent_dev.is_some_and(|d| d != md.dev()) {
+            return Err("it is a mounted drive; unmount it instead".into());
+        }
+        if md.is_dir()
+            && let Some(m) = mounted_inside(Path::new(path), md.dev())
+        {
+            return Err(format!("it holds a mounted drive ({}); unmount that first", m.display()));
+        }
         let r = if md.is_dir() {
             std::fs::remove_dir_all(path)
         } else {

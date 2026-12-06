@@ -139,7 +139,7 @@ cargo test --release
 | `tests/layout.rs` | The layout file reads back the same, a missing or damaged file gives the defaults, and the window restores a layout and writes changes. |
 | `tests/theme.rs` | Light and dark follow the system theme; text, warnings and the accent meet WCAG contrast in both palettes. |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. Explorer's "Scan with disktree" command, with a clicked drive (`"C:\"` arrives as `C:"`) or folder filled in, reaches the scan as that drive or folder. |
-| `tests/linux.rs` | Linux only, on a scratch folder: symlink loops (to the root, to `.`, dangling) listed but not followed, size on disk equal to `st_blocks` × 512, a sparse file counted by its blocks, hard links counted once. `/proc/self/mounts` lines parsed and unescaped (` `), and which mounts count as drives. |
+| `tests/linux.rs` | Linux only, on a scratch folder: symlink loops (to the root, to `.`, dangling) listed but not followed, size on disk equal to `st_blocks` × 512, a sparse file counted by its blocks, hard links counted once. `/proc/self/mounts` lines parsed and unescaped (` `), and which mounts count as drives (an odd byte or a no-break space in one does not break the rest). Deletes refused across a mounted drive and for names that are not valid text; a folder whose items cannot be looked at is unreadable, not empty; quotes kept in names; a hard-linked symlink counted once. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
 `examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance; `SEARCH="*.mov"` shows the Search tab with that query run. Its screenshots show real file names, so keep them local. The README screenshots come from a made-up scan instead:
@@ -193,10 +193,16 @@ Mapped drives and `\server\share` paths are scanned with the directory walk, usi
 
 ## Linux
 
-The same window and CLI build on Linux (tested on Ubuntu 26.04 in WSL, window shown through WSLg). Windows-only code sits behind `#[cfg(windows)]`; `src/unix.rs` gives Linux the same functions.
+The same window and CLI build on Linux. The port is generic: nothing in it is tied to one distribution, and no distribution package is made here. Windows-only code sits behind `#[cfg(windows)]`; `src/unix.rs` gives Linux the same functions. Tested in WSL (Ubuntu 26.04, window through WSLg).
+
+To build, install Rust (rustup) and, from your distribution's packages:
+
+- a C toolchain and linker (the C library's development files included) and `pkg-config`;
+- the libraries the egui window loads: xkbcommon (with its X11 part), Wayland client, X11 with Xcursor, Xrandr and Xi, and OpenGL/EGL (Mesa). Package names differ per distribution; the `-dev`/`-devel` ones are needed for xkbcommon, Wayland and X11.
+
+Optional at run time: `xdg-open` (Open folder), `zenity` or `kdialog` (Save dialogs).
 
 ```sh
-sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0   libwayland-dev libx11-dev libxcursor1 libxrandr2 libxi6 libgl1 libegl1 fonts-dejavu-core
 cargo build --release
 ./target/release/disktree ~/Projects
 ./target/release/disktree-cli / --top 20
@@ -208,7 +214,8 @@ What is different:
 - **One scanner:** the parallel directory walk (`symlink_metadata`, never following symlinks). There is no MFT reader, no stream query and no admin mode: no Run as administrator button or badge, and the Options menu has only the scan-file items.
 - **Sizes:** size on disk is `st_blocks` × 512, so sparse files count only their written blocks. Hard links are counted once by device and inode. The walk stays on the file system it started on: a mount point inside the scanned folder is listed as a link, not entered.
 - **Drives:** the start screen lists mounts from `/proc/self/mounts` with `statvfs` sizes, `/` first. Kernel and memory file systems (proc, sysfs, tmpfs, squashfs, overlay, ...) and places like `/proc`, `/run/user`, `/snap` and `/boot/efi` are left out. NFS, SMB, sshfs and 9p mounts are shown as network drives; mounts under `/media` and `/run/media` as removable.
-- **Delete** moves items to the freedesktop Trash (`~/.local/share/Trash`), with the same confirmation dialogs; Shift+Delete deletes permanently.
+- **Delete** moves items to the freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`), network mounts included, with the same confirmation dialogs; Shift+Delete deletes permanently. A permanent delete is refused for a mounted drive or a folder with a drive mounted inside it (the scan never looked there), and any delete is refused for an item whose name, or a folder's above it, is not valid text on disk (it is shown with the replacement character U+FFFD, so the path could name another item).
+- **Unreadable folders:** a folder that can be listed but whose items cannot be looked at (no `x` permission) is marked unreadable, not shown as empty.
 - **Open folder** (instead of Show in Explorer) runs `xdg-open` on the item's folder. There is no shell right-click menu; right-click shows disktree's own menu.
 - **Save dialogs** use `zenity` or `kdialog` when one is installed; otherwise the file goes to `~/Downloads`.
 - **Fonts:** egui's built-in fonts, with plain-text markers instead of icons.

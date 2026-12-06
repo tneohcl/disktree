@@ -294,14 +294,15 @@ mod sys {
     /// entered (marked as a link, like a junction on Windows).
     pub fn raw_entry(name: String, md: &std::fs::Metadata, parent_dev: u64) -> RawEntry {
         let ft = md.file_type();
-        let alloc = md.blocks() * 512;
+        // On another file system: a mount point (a folder, or a single file
+        // bound in), listed but not counted.
+        let foreign = md.dev() != parent_dev;
+        let alloc = if foreign { 0 } else { md.blocks() * 512 };
         let mut attrs = 0;
         if ft.is_dir() {
             attrs |= FA_DIRECTORY;
-            if md.dev() != parent_dev {
-                attrs |= FA_REPARSE;
-            }
-        } else if ft.is_symlink() {
+        }
+        if ft.is_symlink() || foreign {
             attrs |= FA_REPARSE;
         }
         if ft.is_file() && alloc < md.size() {
@@ -310,14 +311,15 @@ mod sys {
         // A folder's own blocks are counted with its listing; a link's
         // size is the length of the path it holds, which is no file's
         // content (Windows also lists links as 0 bytes).
-        let content = ft.is_file();
+        let content = ft.is_file() && !foreign;
         RawEntry {
             name,
             size: if content { md.size() } else { 0 },
             alloc: if ft.is_dir() { 0 } else { alloc },
             mtime: crate::win::unix_to_filetime(md.mtime(), md.mtime_nsec()),
             attrs,
-            file_id: if ft.is_file() {
+            // A symlink can be hard-linked too.
+            file_id: if !ft.is_dir() && !foreign {
                 file_id(md.dev(), md.ino())
             } else {
                 0
@@ -337,9 +339,15 @@ mod sys {
                 partial = true;
                 break;
             };
-            // Gone between the listing and the look: skip it.
-            let Ok(md) = item.path().symlink_metadata() else {
-                continue;
+            // Gone between the listing and the look: skip it. Any other
+            // failure (no permission to look) leaves the folder unreadable.
+            let md = match item.path().symlink_metadata() {
+                Ok(md) => md,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    partial = true;
+                    continue;
+                }
             };
             out.push(raw_entry(
                 item.file_name().to_string_lossy().into_owned(),
