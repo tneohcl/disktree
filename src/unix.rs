@@ -220,8 +220,21 @@ pub fn drive_letters(removable: bool) -> Vec<(String, DriveKind)> {
         out.push((m.point, kind));
     }
     dedupe_by_device(&mut out);
+    // The home folder is not a mount, but it is the first place to look for space.
+    if let Some(h) = home_dir()
+        && !out.iter().any(|(p, _)| *p == h)
+    {
+        out.push((h, DriveKind::Fixed));
+    }
     out.sort_by_key(|(p, k)| (p != "/", *k == DriveKind::Network, p.clone()));
     out
+}
+
+/// The user's home folder, when `$HOME` names an existing folder.
+fn home_dir() -> Option<String> {
+    let h = std::env::var("HOME").ok()?;
+    let h = h.trim_end_matches('/').to_string();
+    (!h.is_empty() && Path::new(&h).is_dir()).then_some(h)
 }
 
 /// A device mounted more than once (bind mounts, a sandbox's copies of the host's
@@ -277,6 +290,8 @@ pub fn probe_drive(root: String, kind: DriveKind) -> Option<DriveInfo> {
     };
     let label = if root == "/" || root == HOST_ROOT {
         "System".to_string()
+    } else if home_dir().as_deref() == Some(root.as_str()) {
+        "Home".to_string()
     } else {
         Path::new(&root)
             .file_name()
