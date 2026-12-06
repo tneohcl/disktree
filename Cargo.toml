@@ -1,6 +1,6 @@
 [package]
 name = "disktree"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Fast, read-only disk space analyser for Windows and Linux: NTFS MFT reader, folder tree and treemap"
 license = "MIT"
