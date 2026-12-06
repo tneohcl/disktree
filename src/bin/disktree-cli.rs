@@ -32,8 +32,13 @@ fn main() {
             "--top" => top = args.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--find" => find = args.next(),
             "--csv" => csv = args.next(),
+            "-V" | "--version" => {
+                println!("disktree-cli {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "-h" | "--help" => {
                 println!("usage: disktree-cli <drive or folder> [--walk] [--quick] [--top N] [--find QUERY] [--csv FILE]
+       disktree-cli --version
   --quick       walk without querying each file's streams (faster; misses alternate data streams)
   --find QUERY  list matches, largest first. QUERY terms (all must match):
                   *.mov  render  *.mov;*.mp4  \\cache\\  >1GB  <500MB
