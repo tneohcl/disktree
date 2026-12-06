@@ -1,6 +1,7 @@
 use super::colors::{DARK, Kind, LIGHT, Palette, kind_of, pal, use_light};
 use super::icons;
 use super::layout::{Layout, Placement, SideTab, SortCol};
+use crate::SEP;
 use crate::format::{bytes, count, percent};
 use crate::model::{ExtStat, NONE, Tree, flags};
 use crate::scan::{ScanRequest, counted_alloc, normalise, unscanned};
@@ -21,11 +22,19 @@ const ROW_H: f32 = 24.0;
 
 /// The search syntax, shown under the search box: (example, meaning).
 /// What the "[not scanned]" row and the admin bar stand for.
+#[cfg(windows)]
 const UNSCANNED_HELP: &str = "Windows says this much of the drive is used, but disktree could not read it.\n\
 Without administrator rights Windows hides some of its own data:\n\
 restore points and shadow copies (System Volume Information),\n\
 the NTFS file table itself, other users' folders and some system folders.\n\n\
 Run as administrator to read the whole drive (much faster, too).";
+#[cfg(not(windows))]
+const UNSCANNED_HELP: &str = "The file system says this much is used, but disktree could not read it:\n\
+folders you have no permission to open, or space the file system keeps for itself.";
+
+/// Where a delete that can be undone goes, and the file manager's name.
+const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+const SHOW_IN: &str = if cfg!(windows) { "Show in Explorer" } else { "Open folder" };
 
 const SEARCH_HELP: [(&str, &str); 9] = [
     ("*.mov   render", "name (wildcards * and ?)"),
@@ -732,7 +741,7 @@ impl DiskTreeApp {
         let modal = egui::Modal::new(egui::Id::unique("batch_dialog")).show(ctx, |ui| {
             ui.set_width(560.0);
             let what = plural(items.len(), "item");
-            ui.heading(if permanent { format!("Delete {what} permanently?") } else { format!("Move {what} to the Recycle Bin?") });
+            ui.heading(if permanent { format!("Delete {what} permanently?") } else { format!("Move {what} to the {BIN}?") });
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for (&n, p) in items.iter().zip(&paths) {
@@ -745,12 +754,12 @@ impl DiskTreeApp {
             ui.add_space(4.0);
             ui.label(format!("{} on disk in all.", bytes(size)));
             if remote {
-                ui.colored_label(red, "Some of them are on a network drive, which has no Recycle Bin.");
+                ui.colored_label(red, format!("Some of them are on a network drive, which has no {BIN}."));
             }
             if permanent {
                 ui.colored_label(red, "They will be deleted permanently. This cannot be undone.");
             } else {
-                ui.label(RichText::new("You can restore them from the Recycle Bin.").color(pal().text_dim));
+                ui.label(RichText::new(format!("You can restore them from the {BIN}.")).color(pal().text_dim));
             }
             ui.label(
                 RichText::new("Each is checked again just before it is deleted; anything protected or changed since the scan is skipped.")
@@ -758,7 +767,7 @@ impl DiskTreeApp {
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let label = if permanent { "Delete permanently" } else { "Move to Recycle Bin" };
+                let label = if permanent { "Delete permanently".to_string() } else { format!("Move to {BIN}") };
                 let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { pal().text }))
                     .fill(if permanent { pal().danger_fill } else { ui.visuals().widgets.inactive.weak_bg_fill });
                 confirm = ui.add(btn).clicked();
@@ -791,15 +800,19 @@ impl DiskTreeApp {
         let remote = win::is_remote(&path);
         let permanent = perm_key || remote;
         let lower = path.to_ascii_lowercase();
-        let system_area = ["\\windows", "\\program files", "\\programdata"]
-            .iter()
-            .any(|p| lower.get(2..).is_some_and(|r| r.starts_with(p)));
+        let system_area = if cfg!(windows) {
+            ["\\windows", "\\program files", "\\programdata"].iter().any(|p| lower.get(2..).is_some_and(|r| r.starts_with(p)))
+        } else {
+            ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/boot", "/opt", "/var/lib"]
+                .iter()
+                .any(|p| path.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+        };
         let mut confirm = false;
         let mut cancel = false;
         let red = pal().bad;
         let modal = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
             ui.set_width(520.0);
-            ui.heading(if permanent { "Delete permanently?" } else { "Move to the Recycle Bin?" });
+            ui.heading(if permanent { "Delete permanently?".to_string() } else { format!("Move to the {BIN}?") });
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(&path).monospace()).wrap());
             ui.add_space(4.0);
@@ -811,22 +824,23 @@ impl DiskTreeApp {
             ui.label(what);
             if remote {
                 ui.add_space(4.0);
-                ui.colored_label(red, "This is on a network drive, which has no Recycle Bin.");
+                ui.colored_label(red, format!("This is on a network drive, which has no {BIN}."));
             }
             if permanent {
                 ui.colored_label(red, "It will be deleted permanently. This cannot be undone.");
             } else {
-                ui.label(RichText::new("You can restore it from the Recycle Bin.").color(pal().text_dim));
+                ui.label(RichText::new(format!("You can restore it from the {BIN}.")).color(pal().text_dim));
             }
             if system_area {
-                ui.colored_label(pal().warn, "This is inside a Windows or program folder. Programs may stop working.");
+                let what = if cfg!(windows) { "a Windows or program" } else { "a system" };
+                ui.colored_label(pal().warn, format!("This is inside {what} folder. Programs may stop working."));
             }
             if nd.has(flags::LINK_DUP) || nd.has(flags::REPARSE) {
                 ui.label(RichText::new("This is a link: only the link is removed, not what it points to.").color(pal().text_dim));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let label = if permanent { "Delete permanently" } else { "Move to Recycle Bin" };
+                let label = if permanent { "Delete permanently".to_string() } else { format!("Move to {BIN}") };
                 let btn = egui::Button::new(RichText::new(label).color(if permanent { Color32::WHITE } else { pal().text }))
                     .fill(if permanent { pal().danger_fill } else { ui.visuals().widgets.inactive.weak_bg_fill });
                 if ui.add(btn).clicked() {
@@ -899,7 +913,13 @@ impl DiskTreeApp {
         self.apply_sort();
     }
 
+    /// No Windows menu on Linux: there `hwnd` is never set, so the window's
+    /// own right-click menu is shown instead and this is not reached.
+    #[cfg(not(windows))]
+    fn shell_menu(&mut self, _ctx: &egui::Context, _n: u32) {}
+
     /// Open the Windows right-click menu for `n` at the pointer.
+    #[cfg(windows)]
     fn shell_menu(&mut self, ctx: &egui::Context, n: u32) {
         let Some(t) = self.session.tree() else { return };
         let nd = t.node(n);
@@ -1388,7 +1408,7 @@ impl DiskTreeApp {
                 [(ui.available_width() - reserve).clamp(110.0, 260.0), 26.0],
                 egui::TextEdit::singleline(&mut self.target)
                     .id(egui::Id::unique("target_path"))
-                    .hint_text("Folder or \\\\server\\share   Ctrl+L"),
+                    .hint_text(if cfg!(windows) { "Folder or \\\\server\\share   Ctrl+L" } else { "Folder   Ctrl+L" }),
             );
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if busy {
@@ -1411,34 +1431,37 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(icons::icon(icons::SETTINGS, 14.0, pal().text_dim, "Options"), |ui| {
                     ui.set_min_width(300.0);
-                    ui.label(RichText::new("Scanning").font(FontId::new(13.0, icons::semibold())));
-                    ui.checkbox(&mut self.force_walk, "Walk folders instead of reading the MFT").on_hover_text(
-                        "Enumerate folders instead of reading the master file table.\nSlower, but needs no admin rights.",
-                    );
-                    ui.checkbox(&mut self.quick_walk, "Quick walk (skip alternate data streams)").on_hover_text(
-                        "When walking folders, don't ask each file for its streams.\nAbout 3x faster on a system drive, but alternate data streams\nare not counted. Network drives always skip them.",
-                    );
-                    ui.separator();
-                    ui.label(RichText::new("Explorer").font(FontId::new(13.0, icons::semibold())));
-                    let mut on = self.explorer_menu.is_some();
-                    let other = self.explorer_menu.as_deref().filter(|p| {
-                        std::env::current_exe().map(|e| !e.to_string_lossy().eq_ignore_ascii_case(p)).unwrap_or(false)
-                    });
-                    let mut hover = String::from(
-                        "Adds \"Scan with disktree\" when you right-click a folder, a drive,\nor the empty space inside a folder. Only for your user account;\nno administrator rights needed. Untick to remove it again.\n\nOn Windows 11 it is under \"Show more options\" (Shift+F10).",
-                    );
-                    if let Some(p) = other {
-                        hover.push_str(&format!("\n\nNow it starts {p}.\nUntick and tick again to use this copy."));
-                    }
-                    if ui.checkbox(&mut on, "\"Scan with disktree\" in the right-click menu").on_hover_text(hover).changed() {
-                        self.notice = Some(match win::set_explorer_menu(on) {
-                            Ok(()) if on => ("Added \"Scan with disktree\" to Explorer's right-click menu.".into(), false),
-                            Ok(()) => ("Removed \"Scan with disktree\" from Explorer's right-click menu.".into(), false),
-                            Err(e) => (format!("Explorer menu: {e}"), true),
+                    // No MFT, streams or Explorer on Linux: only the scan file.
+                    if cfg!(windows) {
+                        ui.label(RichText::new("Scanning").font(FontId::new(13.0, icons::semibold())));
+                        ui.checkbox(&mut self.force_walk, "Walk folders instead of reading the MFT").on_hover_text(
+                            "Enumerate folders instead of reading the master file table.\nSlower, but needs no admin rights.",
+                        );
+                        ui.checkbox(&mut self.quick_walk, "Quick walk (skip alternate data streams)").on_hover_text(
+                            "When walking folders, don't ask each file for its streams.\nAbout 3x faster on a system drive, but alternate data streams\nare not counted. Network drives always skip them.",
+                        );
+                        ui.separator();
+                        ui.label(RichText::new("Explorer").font(FontId::new(13.0, icons::semibold())));
+                        let mut on = self.explorer_menu.is_some();
+                        let other = self.explorer_menu.as_deref().filter(|p| {
+                            std::env::current_exe().map(|e| !e.to_string_lossy().eq_ignore_ascii_case(p)).unwrap_or(false)
                         });
-                        self.explorer_menu = win::explorer_menu();
+                        let mut hover = String::from(
+                            "Adds \"Scan with disktree\" when you right-click a folder, a drive,\nor the empty space inside a folder. Only for your user account;\nno administrator rights needed. Untick to remove it again.\n\nOn Windows 11 it is under \"Show more options\" (Shift+F10).",
+                        );
+                        if let Some(p) = other {
+                            hover.push_str(&format!("\n\nNow it starts {p}.\nUntick and tick again to use this copy."));
+                        }
+                        if ui.checkbox(&mut on, "\"Scan with disktree\" in the right-click menu").on_hover_text(hover).changed() {
+                            self.notice = Some(match win::set_explorer_menu(on) {
+                                Ok(()) if on => ("Added \"Scan with disktree\" to Explorer's right-click menu.".into(), false),
+                                Ok(()) => ("Removed \"Scan with disktree\" from Explorer's right-click menu.".into(), false),
+                                Err(e) => (format!("Explorer menu: {e}"), true),
+                            });
+                            self.explorer_menu = win::explorer_menu();
+                        }
+                        ui.separator();
                     }
-                    ui.separator();
                     ui.label(RichText::new("Scan file").font(FontId::new(13.0, icons::semibold())));
                     let idle = !self.session.is_busy();
                     if ui
@@ -1455,10 +1478,16 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                     }
                     ui.separator();
                     ui.label(RichText::new(concat!("disktree ", env!("CARGO_PKG_VERSION"))).small().color(pal().text_dim)).on_hover_text(
-                        "Read-only disk space analyser. If it ever crashes, the details are in\n%APPDATA%\\disktree\\crash.log",
+                        if cfg!(windows) {
+                            "Read-only disk space analyser. If it ever crashes, the details are in\n%APPDATA%\\disktree\\crash.log"
+                        } else {
+                            "Read-only disk space analyser. If it ever crashes, the details are in\n~/.config/disktree/crash.log"
+                        },
                     );
                 });
-                if self.elevated {
+                if !cfg!(windows) {
+                    // No admin relaunch on Linux.
+                } else if self.elevated {
                     // The badge is also the way back: a click opens one item.
                     let badge = pill(ui, icons::SHIELD, if compact { "Admin" } else { "Administrator" }, pal().accent);
                     let badge = ui
@@ -1532,7 +1561,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                 let items = t.without_nested(&self.marked);
                 let size: u64 = items.iter().map(|&n| t.node(n).t_alloc).sum();
                 ui.colored_label(pal().accent, format!("{} marked ({size})", plural(self.marked.len(), "item"), size = bytes(size)))
-                    .on_hover_text("Delete: to the Recycle Bin\nShift+Delete: permanently\nCtrl+click: mark or unmark\nEsc: unmark");
+                    .on_hover_text(format!("Delete: to the {BIN}\nShift+Delete: permanently\nCtrl+click: mark or unmark\nEsc: unmark"));
                 ui.label(RichText::new("Delete to remove · Esc to unmark").color(pal().text_dim));
                 return;
             }
@@ -1569,7 +1598,8 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                 ui.separator();
                 let c = counted_alloc(t);
                 ui.label(format!(
-                    "Windows: {} used of {}, {} free · scanned {:.1}% of used",
+                    "{}: {} used of {}, {} free · scanned {:.1}% of used",
+                    if cfg!(windows) { "Windows" } else { "Disk" },
                     bytes(v.used()),
                     bytes(v.total),
                     bytes(v.free),
@@ -1651,7 +1681,11 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                     }
                     ui.add_space(26.0);
                     ui.label(
-                        RichText::new("Or type a folder or \\\\server\\share in the path box above (Ctrl+L) and press Enter.")
+                        RichText::new(if cfg!(windows) {
+                            "Or type a folder or \\\\server\\share in the path box above (Ctrl+L) and press Enter."
+                        } else {
+                            "Or type a folder in the path box above (Ctrl+L) and press Enter."
+                        })
                             .color(pal().text_dim),
                     );
                 });
@@ -1731,7 +1765,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
         let path = t.path(n);
         let is_dir = t.node(n).is_dir();
         let synthetic = t.is_synthetic(n);
-        if ui.add_enabled(!synthetic, egui::Button::new("Show in Explorer")).clicked() {
+        if ui.add_enabled(!synthetic, egui::Button::new(SHOW_IN)).clicked() {
             win::show_in_explorer(&path);
             ui.close();
         }
@@ -1748,7 +1782,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
             ui.close();
         }
         ui.separator();
-        if ui.add_enabled(self.session.delete_blocked(n).is_none(), egui::Button::new("Delete (Recycle Bin)...")).clicked() {
+        if ui.add_enabled(self.session.delete_blocked(n).is_none(), egui::Button::new(format!("Delete ({BIN})..."))).clicked() {
             self.ask_delete(n, false);
             ui.close();
         }
@@ -1971,7 +2005,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                 if !native {
                 resp.context_menu(|ui| {
                     let synthetic = tree.is_synthetic(n);
-                    if ui.add_enabled(!synthetic, egui::Button::new("Show in Explorer")).clicked() {
+                    if ui.add_enabled(!synthetic, egui::Button::new(SHOW_IN)).clicked() {
                         win::show_in_explorer(&tree.path(n));
                         ui.close();
                     }
@@ -2056,7 +2090,9 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                 if k > 0 {
                     ui.label(icons::icon(icons::CHEVRON_RIGHT, 8.0, pal().text_dim, ">"));
                 }
-                let text = RichText::new(t.name(a).trim_end_matches('\\'));
+                let name = t.name(a);
+                // A root keeps its `/` on Linux; `C:\` shows as `C:`.
+                let text = RichText::new(if name.len() > 1 { name.trim_end_matches(SEP) } else { name });
                 let text = if k == last { text.font(FontId::new(13.5, icons::semibold())).color(pal().text) } else { text.color(pal().text_dim) };
                 if ui.add(egui::Button::new(text).frame(false)).clicked() {
                     new_focus = Some(a);
@@ -2359,7 +2395,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                         if p != NONE {
                             let full = t.path(p);
                             let root = t.path(t.root);
-                            let rel = full.strip_prefix(root.as_str()).map(|r| r.trim_start_matches('\\')).unwrap_or(&full);
+                            let rel = full.strip_prefix(root.as_str()).map(|r| r.trim_start_matches(SEP)).unwrap_or(&full);
                             let shown = if rel.is_empty() { "(top level)".to_string() } else { tail_fit(ui, rel) };
                             ui.label(RichText::new(shown).color(pal().text_dim)).on_hover_text(full.as_str());
                         }
@@ -2373,7 +2409,7 @@ Ctrl+F5: scan only the selected folder again").clicked() || enter {
                     }
                     if !native {
                         r.context_menu(|ui| {
-                            if ui.button("Show in Explorer").clicked() {
+                            if ui.button(SHOW_IN).clicked() {
                                 win::show_in_explorer(&t.path(n));
                                 ui.close();
                             }
@@ -2587,7 +2623,7 @@ fn hatch(painter: &egui::Painter, r: Rect, spacing: f32) {
 
 /// Title of a "Smaller items" block. "files" only when it holds files only.
 /// Title-strip text: the folder's name, prefixed by any single-child wrapper
-/// folders above it that gave up their own strip (`a\b\this`).
+/// folders above it that gave up their own strip (`a\b\this`, `a/b/this`).
 fn chain_name(t: &Tree, tile: &Tile) -> String {
     let mut parts = vec![t.name(tile.node)];
     if tile.chain_top != NONE {
@@ -2598,7 +2634,7 @@ fn chain_name(t: &Tree, tile: &Tile) -> String {
         }
     }
     parts.reverse();
-    parts.join("\\")
+    parts.join(&SEP.to_string())
 }
 
 fn smaller_title(s: &Smaller) -> String {
@@ -2697,9 +2733,9 @@ fn tail_fit(ui: &egui::Ui, path: &str) -> String {
         return path.to_string();
     }
     // Add folders from the end while they fit: a few layouts, however deep.
-    let mut out = format!("\u{2026}\\{}", path.rsplit('\\').next().unwrap_or(""));
-    for part in path.rsplit('\\').skip(1) {
-        let s = format!("\u{2026}\\{part}\\{}", &out[out.char_indices().nth(2).map_or(out.len(), |(i, _)| i)..]);
+    let mut out = format!("\u{2026}{SEP}{}", path.rsplit(SEP).next().unwrap_or(""));
+    for part in path.rsplit(SEP).skip(1) {
+        let s = format!("\u{2026}{SEP}{part}{SEP}{}", &out[out.char_indices().nth(2).map_or(out.len(), |(i, _)| i)..]);
         if !fits(&s) {
             break;
         }
@@ -2876,7 +2912,8 @@ impl eframe::App for DiskTreeApp {
             self.status(ui);
             ui.add_space(2.0);
         });
-        let gap = !self.elevated
+        let gap = cfg!(windows)
+            && !self.elevated
             && !self.hide_gap
             && self.session.scanning().is_none()
             && self.session.tree().is_some_and(|t| unscanned(t) > 0);

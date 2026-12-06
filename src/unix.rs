@@ -1,0 +1,511 @@
+//! The platform layer on Linux: the same functions as `win.rs`, so the rest
+//! of disktree calls one set of names on both.
+//!
+//! * Drives are the mounted file systems (`/proc/self/mounts`), without the
+//!   kernel's own (`/proc`, `/sys`, tmpfs, ...); space comes from `statvfs`.
+//! * Delete moves to the freedesktop Trash (the `trash` crate), or deletes
+//!   outright when asked.
+//! * "Show in Explorer" opens the folder with `xdg-open`.
+//! * Save and Open dialogs use `zenity` or `kdialog` when one is installed.
+//! * There is no administrator restart and no Explorer menu entry.
+
+use crate::model::VolumeInfo;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// True when running as root. Not needed for anything: a Linux scan reads
+/// what the user can read, as on Windows without admin.
+pub fn is_elevated() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// What kind of drive (mounted file system) it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Network,
+    Removable,
+}
+
+/// One drive for the drive picker.
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    /// Where it is mounted, e.g. `/` or `/mnt/data`.
+    pub root: String,
+    pub kind: DriveKind,
+    /// A short name: the last part of the mount point ("System" for `/`).
+    pub label: String,
+    /// The source of a network mount (`server:/export`, `//server/share`).
+    pub remote: Option<String>,
+    /// Capacity and free space; `None` when it did not answer.
+    pub info: Option<VolumeInfo>,
+    /// Why `info` is missing, in a few words.
+    pub problem: String,
+}
+
+/// One line of `/proc/self/mounts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub source: String,
+    pub point: String,
+    pub fs: String,
+}
+
+/// File systems that hold no files of the user's: the kernel's own views,
+/// memory-backed ones and read-only package images.
+const PSEUDO_FS: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "ramfs",
+    "cgroup",
+    "cgroup2",
+    "securityfs",
+    "pstore",
+    "bpf",
+    "debugfs",
+    "tracefs",
+    "mqueue",
+    "hugetlbfs",
+    "configfs",
+    "fusectl",
+    "binfmt_misc",
+    "autofs",
+    "rpc_pipefs",
+    "nsfs",
+    "efivarfs",
+    "selinuxfs",
+    "squashfs",
+    "overlay",
+    "fuse.gvfsd-fuse",
+    "fuse.portal",
+    "fuse.snapfuse",
+    "fuse.lxcfs",
+    "none",
+    "rootfs",
+];
+
+/// File systems reached over a network (or, in WSL, Windows' own drives).
+const NETWORK_FS: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "fuse.sshfs",
+    "sshfs",
+    "davfs",
+    "fuse.davfs2",
+    "9p",
+    "drvfs",
+    "afs",
+    "ceph",
+    "glusterfs",
+];
+
+/// Mount points under these are system plumbing, not drives.
+const SKIP_UNDER: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run/user",
+    "/snap",
+    "/usr/lib/wsl",
+    "/mnt/wslg",
+    "/var/lib/docker",
+    "/boot/efi",
+    // WSL mounts its kernel headers here.
+    "/usr/src",
+];
+
+/// Undo the octal escapes `/proc/self/mounts` uses for spaces and the like.
+pub fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse the text of `/proc/self/mounts`.
+pub fn parse_mounts(text: &str) -> Vec<Mount> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (source, point, fs) = (f.next()?, f.next()?, f.next()?);
+            Some(Mount {
+                source: unescape_mount(source),
+                point: unescape_mount(point),
+                fs: fs.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Every mount, as the kernel lists them (later mounts over earlier ones).
+pub fn mounts() -> Vec<Mount> {
+    std::fs::read_to_string("/proc/self/mounts")
+        .map(|t| parse_mounts(&t))
+        .unwrap_or_default()
+}
+
+/// Whether a mount is a drive worth showing, and what kind.
+pub fn mount_kind(m: &Mount) -> Option<DriveKind> {
+    if PSEUDO_FS.contains(&m.fs.as_str()) {
+        return None;
+    }
+    let under = |dir: &str| m.point == dir || m.point.starts_with(&format!("{dir}/"));
+    if SKIP_UNDER.iter().any(|d| under(d)) {
+        return None;
+    }
+    if NETWORK_FS.contains(&m.fs.as_str()) {
+        Some(DriveKind::Network)
+    } else if under("/media") || under("/run/media") {
+        Some(DriveKind::Removable)
+    } else {
+        Some(DriveKind::Fixed)
+    }
+}
+
+/// The drives as (mount point, kind), `/` first, each mount point once.
+pub fn drive_letters(removable: bool) -> Vec<(String, DriveKind)> {
+    let mut out: Vec<(String, DriveKind)> = Vec::new();
+    for m in mounts() {
+        let Some(kind) = mount_kind(&m) else { continue };
+        if kind == DriveKind::Removable && !removable {
+            continue;
+        }
+        // A later mount on the same point hides the earlier one.
+        out.retain(|(p, _)| *p != m.point);
+        out.push((m.point, kind));
+    }
+    out.sort_by_key(|(p, k)| (p != "/", *k == DriveKind::Network, p.clone()));
+    out
+}
+
+/// The mounted file systems for the drive picker. Network mounts can be
+/// slow to answer, so call this off the UI thread.
+pub fn list_drives(removable: bool) -> Vec<DriveInfo> {
+    drive_letters(removable)
+        .into_iter()
+        .filter_map(|(root, kind)| probe_drive(root, kind))
+        .collect()
+}
+
+/// Ask one mount for its space.
+pub fn probe_drive(root: String, kind: DriveKind) -> Option<DriveInfo> {
+    // A single file can be mounted too (WSL's `/init`): not a drive. Network
+    // mounts are not asked here, as a dead server would hold this up.
+    if kind != DriveKind::Network && !Path::new(&root).is_dir() {
+        return None;
+    }
+    let remote = if kind == DriveKind::Network {
+        mount_of(&root).map(|m| m.source)
+    } else {
+        None
+    };
+    let (info, problem) = match volume_status(&root) {
+        Ok(v) => (Some(v), String::new()),
+        Err(e) => (None, drive_problem(&e)),
+    };
+    let label = if root == "/" {
+        "System".to_string()
+    } else {
+        Path::new(&root)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    Some(DriveInfo {
+        label,
+        root,
+        kind,
+        remote,
+        info,
+        problem,
+    })
+}
+
+/// Every drive (as [`list_drives`]), each asked on its own thread and sent
+/// as soon as it answers. The channel closes when the last one has answered.
+pub fn stream_drives(
+    removable: bool,
+    done: impl Fn() + Send + Sync + 'static,
+) -> crossbeam_channel::Receiver<DriveInfo> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let done = std::sync::Arc::new(done);
+    for (root, kind) in drive_letters(removable) {
+        let (tx, done) = (tx.clone(), done.clone());
+        let _ = std::thread::Builder::new()
+            .name("drive".into())
+            .spawn(move || {
+                if let Some(d) = probe_drive(root, kind) {
+                    let _ = tx.send(d);
+                }
+                drop(tx);
+                done();
+            });
+    }
+    rx
+}
+
+/// A few words for why a mount did not answer.
+pub fn drive_problem(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::EACCES) | Some(libc::EPERM) => "access denied".into(),
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) => "not mounted".into(),
+        Some(libc::EIO)
+        | Some(libc::ETIMEDOUT)
+        | Some(libc::EHOSTDOWN)
+        | Some(libc::EHOSTUNREACH)
+        | Some(libc::ESTALE) => "not connected".into(),
+        _ => "not responding".into(),
+    }
+}
+
+/// The mount `path` lies on (the longest mount point that contains it).
+pub fn mount_of(path: &str) -> Option<Mount> {
+    let inside = |p: &str| p == "/" || path == p || path.starts_with(&format!("{p}/"));
+    mounts()
+        .into_iter()
+        .filter(|m| inside(&m.point))
+        .max_by_key(|m| m.point.len())
+}
+
+/// The server and share of a network mount, by its mount point.
+pub fn unc_of(root: &str) -> Option<String> {
+    mount_of(root)
+        .filter(|m| NETWORK_FS.contains(&m.fs.as_str()))
+        .map(|m| m.source)
+}
+
+/// True for a path on a network mount.
+pub fn is_remote(path: &str) -> bool {
+    mount_of(path).is_some_and(|m| NETWORK_FS.contains(&m.fs.as_str()))
+}
+
+/// True when `path` is a mount point: a "drive root" in disktree's terms,
+/// whose used space can be compared with what a scan finds.
+pub fn is_mount_point(path: &str) -> bool {
+    mounts().iter().any(|m| m.point == path)
+}
+
+/// Local drives' mount points, `/` first.
+pub fn fixed_drives() -> Vec<String> {
+    drive_letters(false)
+        .into_iter()
+        .filter(|(_, k)| *k == DriveKind::Fixed)
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Capacity, free space, block size and file system of the mount at `root`.
+pub fn volume_info(root: &str) -> Option<VolumeInfo> {
+    volume_status(root).ok()
+}
+
+/// [`volume_info`], with the error when it did not answer.
+pub fn volume_status(root: &str) -> std::io::Result<VolumeInfo> {
+    let c =
+        CString::new(root).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let unit = s.f_frsize as u64;
+    let fs = mount_of(root).map(|m| m.fs).unwrap_or_default();
+    Ok(VolumeInfo {
+        total: s.f_blocks as u64 * unit,
+        free: s.f_bfree as u64 * unit,
+        cluster: unit.max(512),
+        fs,
+    })
+}
+
+/// Open the folder holding `path` (or `path` itself, for a folder) in the
+/// file manager. Only opens a window.
+pub fn show_in_explorer(path: &str) {
+    let p = Path::new(path);
+    let dir = if p.is_dir() {
+        p
+    } else {
+        p.parent().unwrap_or(p)
+    };
+    let _ = Command::new("xdg-open")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// No administrator restart on Linux: a scan reads what the user can read.
+pub fn relaunch_as_admin(_args: &[&str]) -> bool {
+    false
+}
+
+/// No administrator restart on Linux, so nothing to drop.
+pub fn relaunch_as_user(_args: &[&str]) -> Result<(), String> {
+    Err("not available on Linux".into())
+}
+
+/// No Explorer right-click entry on Linux.
+pub fn explorer_menu() -> Option<String> {
+    None
+}
+
+/// No Explorer right-click entry on Linux.
+pub fn set_explorer_menu(_on: bool) -> Result<(), String> {
+    Err("not available on Linux".into())
+}
+
+/// Now, as a FILETIME (100 ns ticks since 1601 UTC), the unit the tree keeps
+/// times in on every platform.
+pub fn now_filetime() -> u64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    unix.as_nanos() as u64 / 100 + 116_444_736_000_000_000
+}
+
+/// A file's modification time (seconds and nanoseconds since 1970) as a FILETIME.
+pub fn unix_to_filetime(secs: i64, nanos: i64) -> u64 {
+    let ticks = (secs as i128 + 11_644_473_600) * 10_000_000 + nanos as i128 / 100;
+    ticks.clamp(0, u64::MAX as i128) as u64
+}
+
+/// FILETIME to a local "YYYY-MM-DD HH:MM" string.
+pub fn filetime_local(ft: u64) -> String {
+    if ft == 0 {
+        return String::new();
+    }
+    let secs = (ft / 10_000_000) as i64 - 11_644_473_600;
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+/// Local midnight at the start of the day `y-m-d`, as a FILETIME.
+pub fn local_midnight(y: i32, m: u32, d: u32) -> Option<u64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = y - 1900;
+    tm.tm_mon = m as i32 - 1;
+    tm.tm_mday = d as i32;
+    tm.tm_isdst = -1;
+    let t = unsafe { libc::mktime(&mut tm) };
+    // mktime normalises 31 February into March: refuse days that moved.
+    if t == -1 || tm.tm_mday != d as i32 || tm.tm_mon != m as i32 - 1 {
+        return None;
+    }
+    Some(unix_to_filetime(t as i64, 0))
+}
+
+/// Save dialog for a CSV file. `None` when cancelled.
+pub fn save_csv_dialog(owner: Option<isize>, suggested: &str) -> Option<PathBuf> {
+    file_dialog(owner, Some(suggested), "CSV (comma separated)", "csv")
+}
+
+/// Save (`suggested` given) or Open dialog for one kind of file, through
+/// `zenity` or `kdialog`. Without either, Save writes to the suggested name
+/// in Downloads (or home) and Open is not available. `None` when cancelled.
+pub fn file_dialog(
+    _owner: Option<isize>,
+    suggested: Option<&str>,
+    kind: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let dir = [home.join("Downloads"), home.clone()]
+        .into_iter()
+        .find(|d| d.is_dir())
+        .unwrap_or(home);
+    let start = dir.join(suggested.unwrap_or(""));
+    let filter = format!("{kind} | *.{ext}");
+    let mut zenity = Command::new("zenity");
+    zenity.args([
+        "--file-selection",
+        "--title=disktree",
+        &format!("--file-filter={filter}"),
+    ]);
+    if suggested.is_some() {
+        zenity.args(["--save", "--confirm-overwrite"]);
+    }
+    zenity.arg(format!("--filename={}", start.display()));
+    let mut kdialog = Command::new("kdialog");
+    kdialog
+        .arg(if suggested.is_some() {
+            "--getsavefilename"
+        } else {
+            "--getopenfilename"
+        })
+        .arg(&start)
+        .arg(format!("*.{ext}|{kind}"));
+    for mut cmd in [zenity, kdialog] {
+        match cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+            Ok(out) if out.status.success() => {
+                let p = String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches('\n')
+                    .to_string();
+                if p.is_empty() {
+                    return None;
+                }
+                let mut p = PathBuf::from(p);
+                if suggested.is_some() && p.extension().is_none() {
+                    p.set_extension(ext);
+                }
+                return Some(p);
+            }
+            Ok(_) => return None, // cancelled
+            Err(_) => continue,   // not installed
+        }
+    }
+    suggested.map(|_| start)
+}
+
+/// Delete `path` (a file, or a folder with everything in it). The caller
+/// has already asked the user. With `permanent` false it goes to the Trash;
+/// with `permanent` true it is deleted outright. A link is removed itself,
+/// never what it points to. Returns `Ok(true)` when the item is gone.
+pub fn delete_path(path: &str, permanent: bool) -> Result<bool, String> {
+    let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if permanent {
+        let r = if md.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        r.map_err(|e| format!("could not delete it: {e}"))?;
+    } else {
+        trash::delete(path).map_err(|e| format!("could not move it to the Trash: {e}"))?;
+    }
+    Ok(std::fs::symlink_metadata(path).is_err())
+}

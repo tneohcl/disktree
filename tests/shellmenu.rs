@@ -1,5 +1,7 @@
 //! The Windows Explorer menu, built for a scratch file but never shown.
 
+#![cfg(windows)]
+
 use disktree::shellmenu::{is_destructive, verbs};
 
 #[test]

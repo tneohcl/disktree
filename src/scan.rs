@@ -39,6 +39,7 @@ pub struct ScanRequest {
 }
 
 /// True for `C:`, `C:\`, `c:/`.
+#[cfg(windows)]
 pub fn is_drive_root(p: &str) -> bool {
     let b = p.as_bytes();
     (b.len() == 2 || (b.len() == 3 && (b[2] == b'\\' || b[2] == b'/')))
@@ -48,6 +49,7 @@ pub fn is_drive_root(p: &str) -> bool {
 
 /// Normalise to `C:\` or `C:\folder` (no trailing slash). Stray quotes are
 /// dropped: Explorer's `"exe" "%1"` hands a drive over as `C:"`.
+#[cfg(windows)]
 pub fn normalise(p: &str) -> String {
     let p = p.trim().trim_matches('"').trim().replace('/', "\\");
     if is_drive_root(&p) {
@@ -55,6 +57,56 @@ pub fn normalise(p: &str) -> String {
     }
     let t = p.trim_end_matches('\\').to_string();
     if t.len() >= 2 && t.as_bytes()[1] == b':' { format!("{}{}", t[..1].to_ascii_uppercase(), &t[1..]) } else { t }
+}
+
+/// On Linux, a mount point (`/`, `/home`, `/mnt/data`): the place whose
+/// used space a scan can be compared with.
+#[cfg(unix)]
+pub fn is_drive_root(p: &str) -> bool {
+    let p = normalise(p);
+    p == "/" || crate::win::is_mount_point(&p)
+}
+
+/// On Linux, normalise to `/` or `/folder`: no trailing or doubled `/`, no
+/// `.` or `..`; `~` is the home folder and a relative path is taken from
+/// the current folder.
+#[cfg(unix)]
+pub fn normalise(p: &str) -> String {
+    let p = p.trim().trim_matches('"').trim_matches('\'').trim();
+    let p = match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", std::env::var("HOME").unwrap_or_default())
+        }
+        _ => p.to_string(),
+    };
+    let p = if p.starts_with('/') || p.is_empty() {
+        p
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(&p).to_string_lossy().into_owned())
+            .unwrap_or(p)
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for s in p.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if s == ".." {
+            out.pop();
+        } else {
+            out.push(s);
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// The MFT reader (Windows, elevated).
+#[cfg(windows)]
+fn read_mft(path: &str, progress: &Progress) -> Result<Tree, String> {
+    crate::volume::scan_mft(path, progress)
+}
+
+/// Linux has no MFT to read; [`scan`] never asks there.
+#[cfg(unix)]
+fn read_mft(_path: &str, _progress: &Progress) -> Result<Tree, String> {
+    Err("no MFT reader on this system".into())
 }
 
 /// Run a scan. Blocks; call it from a worker thread.
@@ -65,8 +117,17 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
     let remote = crate::win::is_remote(&path);
     // A share's space belongs to the whole server volume (other shares,
     // snapshots, quotas), so it is not compared with what the walk finds.
-    let vol = if drive && !remote { crate::win::volume_info(&path) } else { None };
-    let ntfs = vol.as_ref().map(|v| v.fs.eq_ignore_ascii_case("NTFS")).unwrap_or(false);
+    let vol = if drive && !remote {
+        crate::win::volume_info(&path)
+    } else {
+        None
+    };
+    // Linux has no MFT reader: there the walk is the scanner, without a note.
+    let ntfs = cfg!(windows)
+        && vol
+            .as_ref()
+            .map(|v| v.fs.eq_ignore_ascii_case("NTFS"))
+            .unwrap_or(false);
 
     let mut note = None;
     let mut tree = None;
@@ -75,7 +136,7 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
     } else if drive && ntfs && !req.force_walk {
         if crate::win::is_elevated() {
             progress.set_phase("reading MFT");
-            match crate::volume::scan_mft(&path, progress) {
+            match read_mft(&path, progress) {
                 Ok(t) => tree = Some(t),
                 Err(e) if e == "cancelled" => return Err(e),
                 Err(e) => note = Some(format!("MFT read failed ({e}); used a directory walk")),
@@ -83,7 +144,7 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
         } else {
             note = Some("not running as administrator: used a directory walk (slower; system folders not counted)".into());
         }
-    } else if drive && !ntfs && !req.force_walk {
+    } else if drive && !ntfs && !req.force_walk && cfg!(windows) {
         note = Some("not NTFS: used a directory walk".into());
     }
     let mut tree = match tree {
@@ -94,8 +155,12 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
             // per file, so network walks always skip it.
             let skip = req.skip_streams || remote;
             let t = crate::walk::scan_walk_with(&path, progress, !skip)?;
-            if skip {
-                let n = if remote { "alternate data streams not counted" } else { "alternate data streams not counted (quick walk)" };
+            if skip && cfg!(windows) {
+                let n = if remote {
+                    "alternate data streams not counted"
+                } else {
+                    "alternate data streams not counted (quick walk)"
+                };
                 note = Some(match note {
                     Some(o) => format!("{o}; {n}"),
                     None => n.to_string(),

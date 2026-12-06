@@ -271,13 +271,21 @@ const MAX_PATH_UNITS: usize = 32_767;
 /// stream colon, or NUL. (Names Windows would read as another name, such as
 /// a trailing dot, can be real on NTFS; deletes check those, see
 /// [`crate::session::changed_since_scan`].)
+#[cfg(windows)]
 fn plain_name(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', ':', '\u{5c}', '\u{0}'])
+}
+
+/// On Linux a name may hold anything but `/` and NUL.
+#[cfg(unix)]
+fn plain_name(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\u{0}'])
 }
 
 /// A scanned folder as the scanner names it: `C:\`, `C:\a\b` or
 /// `\\server\share\a`, also in the `\\?\C:\a` and `\\?\UNC\server\share`
 /// forms (a trailing `\` allowed), each part a [`plain_name`].
+#[cfg(windows)]
 fn root_name(s: &str) -> bool {
     let (s, unc) = match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
         (Some(r), _) => (r, true),
@@ -303,6 +311,21 @@ fn root_name(s: &str) -> bool {
         return false;
     };
     rest.split('\\').all(plain_name)
+}
+
+/// On Linux a scanned folder is an absolute path: `/` or `/a/b` (a trailing
+/// `/` allowed), each part a [`plain_name`].
+#[cfg(unix)]
+fn root_name(s: &str) -> bool {
+    match s.strip_prefix('/') {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_suffix('/')
+            .unwrap_or(rest)
+            .split('/')
+            .all(plain_name),
+        None => false,
+    }
 }
 
 fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
@@ -366,9 +389,12 @@ mod tests {
     use super::*;
     use crate::model::{Entry, TreeBuilder};
 
-    /// X:\ with folder `a` holding file `f`.
+    /// A scanned root as this platform names one.
+    const ROOT: &str = if cfg!(windows) { "X:\\" } else { "/x" };
+
+    /// X:\ (/x on Linux) with folder `a` holding file `f`.
     fn small() -> Tree {
-        let mut b = TreeBuilder::new("X:\\");
+        let mut b = TreeBuilder::new(ROOT);
         let a = b.add(0, "a", Entry::dir());
         b.add(a, "f", Entry::file(10, 4096));
         b.finish(ScanStats::default())
@@ -424,9 +450,10 @@ mod tests {
         let mut t = small();
         let f = named(&t, "f");
         let off = t.names.len() as u32;
-        t.names.push_str("C:\\$Recycle.Bin\\x");
+        let path = if cfg!(windows) { "C:\\$Recycle.Bin\\x" } else { "/tmp/x" };
+        t.names.push_str(path);
         t.nodes[f].name_off = off;
-        t.nodes[f].name_len = 17;
+        t.nodes[f].name_len = path.len() as u32;
         assert!(reload(&t).is_err(), "a path as a name");
         let mut t = small();
         let a = named(&t, "a");
@@ -436,7 +463,9 @@ mod tests {
 
     #[test]
     fn names_must_be_single_path_parts() {
-        for bad in ["..", ".", "", "a\\b", "a/b", "a:b"] {
+        // On Linux `\` and `:` are ordinary name characters.
+        let bad: &[&str] = if cfg!(windows) { &["..", ".", "", "a\\b", "a/b", "a:b"] } else { &["..", ".", "", "a/b", "a\0b"] };
+        for &bad in bad {
             let mut t = small();
             let f = named(&t, "f");
             let off = t.names.len() as u32;
@@ -461,13 +490,13 @@ mod tests {
     #[test]
     fn paths_longer_than_windows_allows_are_refused() {
         // 2,000 folders deep, each named with 20 characters: 42,000 units.
-        let mut b = TreeBuilder::new("X:\\");
+        let mut b = TreeBuilder::new(ROOT);
         let mut p = 0;
         for _ in 0..2000 {
             p = b.add(p, "aaaaaaaaaaaaaaaaaaaa", Entry::dir());
         }
         assert!(reload(&b.finish(ScanStats::default())).is_err());
-        let mut b = TreeBuilder::new("X:\\");
+        let mut b = TreeBuilder::new(ROOT);
         let mut p = 0;
         for _ in 0..1000 {
             p = b.add(p, "aaaaaaaaaaaaaaaaaaaa", Entry::dir());
@@ -475,12 +504,24 @@ mod tests {
         assert!(reload(&b.finish(ScanStats::default())).is_ok(), "21,000 units is fine");
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_root_must_be_a_full_path() {
         for good in [r"C:\", r"C:\a\b", r"C:\a\", r"\\srv\share", r"\\srv\share\x", r"\\?\D:\folder", r"\\?\D:\", r"\\?\UNC\srv\share\x"] {
             assert!(root_name(good), "{good}");
         }
         for bad in ["", "a", "C:", "C:a", r"C:\\", r"C:\..\x", r"C:\a\\b", r"\\srv\..", "/x", r"\\?\..\x"] {
+            assert!(!root_name(bad), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_root_must_be_a_full_path() {
+        for good in ["/", "/a/b", "/a/", "/a b/c:d", r"/a\b"] {
+            assert!(root_name(good), "{good}");
+        }
+        for bad in ["", "a", "a/b", "//", "/a//b", "/..", "/a/../b", "/./a", r"C:\"] {
             assert!(!root_name(bad), "{bad}");
         }
     }

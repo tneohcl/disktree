@@ -47,8 +47,9 @@ fn main() -> eframe::Result {
 }
 
 /// The release build has no console, so a crash would leave no trace.
-/// Append what happened to `%APPDATA%\disktree\crash.log`; when the
-/// window's own thread fails, also say so on screen.
+/// Append what happened to `crash.log` in the settings folder
+/// (`%APPDATA%\disktree`, `~/.config/disktree` on Linux); when the window's
+/// own thread fails, also say so on screen.
 fn log_crashes() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -59,7 +60,7 @@ fn log_crashes() {
             env!("CARGO_PKG_VERSION"),
             std::backtrace::Backtrace::force_capture()
         );
-        let file = std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("disktree").join("crash.log"));
+        let file = disktree::ui::layout::config_dir().map(|d| d.join("crash.log"));
         if let Some(f) = &file {
             use std::io::Write;
             let _ = std::fs::create_dir_all(f.parent().unwrap());
@@ -75,10 +76,21 @@ fn log_crashes() {
     }));
 }
 
+#[cfg(windows)]
 fn message_box(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::HSTRING;
     unsafe {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("disktree"), MB_ICONERROR | MB_OK);
     }
+}
+
+/// On Linux: the terminal it was started from, and a desktop dialog when
+/// `zenity` is installed.
+#[cfg(unix)]
+fn message_box(text: &str) {
+    eprintln!("{text}");
+    let _ = std::process::Command::new("zenity")
+        .args(["--error", "--title=disktree", "--no-markup", "--text", text])
+        .status();
 }

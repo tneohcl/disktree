@@ -122,7 +122,11 @@ fn main() {
             bytes(n.t_alloc),
             percent(n.t_alloc, root.t_alloc),
             t.name(c),
-            if n.is_dir() { "\\" } else { "" }
+            if n.is_dir() {
+                std::path::MAIN_SEPARATOR_STR
+            } else {
+                ""
+            }
         );
     }
     println!("\nlargest files:");

@@ -6,6 +6,8 @@
 //! under test. If the scratch folder is not on NTFS the tests say so and
 //! stop; they never report a pass they did not check.
 
+#![cfg(windows)]
+
 use disktree::model::{Tree, flags};
 use disktree::scan::Progress;
 use disktree::walk::{parse_stream_info, scan_walk, scan_walk_with, stream_alloc};

@@ -16,26 +16,33 @@
 //! alternate data streams included. That is one extra open per file; when it
 //! fails, the directory entry's figure is kept and the file is counted in
 //! [`ScanStats::stream_errors`].
+//!
+//! On Linux each directory is read with `read_dir` and each entry asked for
+//! its metadata without following links: size on disk is `st_blocks * 512`,
+//! hard links are matched by device and inode, a folder's own blocks count
+//! for it, and a folder on another file system (a mount point) is listed but
+//! not entered, as a junction is on Windows. There are no streams to ask for.
 
+use crate::SEP;
 use crate::model::{Entry, NONE, ScanMode, ScanStats, Tree, TreeBuilder, flags};
 use crate::scan::Progress;
-use crate::win::{Handle, wide};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::atomic::AtomicU64;
-use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    FileStreamInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
-};
-use windows::core::PCWSTR;
 
-const FA_DIRECTORY: u32 = 0x10;
-const FA_REPARSE: u32 = 0x400;
-const FA_SPARSE: u32 = 0x200;
-const FA_COMPRESSED: u32 = 0x800;
+pub use sys::{list_dir_streams, stream_alloc};
+
+/// Entry attributes, in Windows' bits on every platform.
+pub const FA_DIRECTORY: u32 = 0x10;
+pub const FA_REPARSE: u32 = 0x400;
+pub const FA_SPARSE: u32 = 0x200;
+pub const FA_COMPRESSED: u32 = 0x800;
+
+/// Files are asked for their streams one by one (Windows only: Linux file
+/// systems have no alternate data streams, and the listing already gives
+/// the size on disk).
+const PER_FILE_STREAMS: bool = cfg!(windows);
 
 /// One raw directory entry.
 #[derive(Clone, Debug)]
@@ -130,96 +137,218 @@ pub fn parse_stream_info(buf: &[u8]) -> StreamAlloc {
     out
 }
 
-/// Ask an open handle for its streams. A folder without named streams
-/// answers "end of file": that is zero streams, not an error.
-fn query_streams(h: HANDLE, buf: &mut Vec<u8>) -> Result<StreamAlloc, String> {
-    loop {
-        let r = unsafe { GetFileInformationByHandleEx(h, FileStreamInfo, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
-        match r {
-            Ok(()) => return Ok(parse_stream_info(buf)),
-            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(StreamAlloc::default()),
-            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && buf.len() < (1 << 20) => {
-                let n = buf.len() * 4;
-                buf.resize(n, 0);
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
-/// Allocated size of every stream of the file or folder at `path` (a full
-/// path). Opens it for attributes only, without following reparse points.
-pub fn stream_alloc(path: &str) -> Result<StreamAlloc, String> {
-    let p = if path.starts_with("\\\\") { path.to_string() } else { format!("\\\\?\\{path}") };
-    let w = wide(&p);
-    let h = unsafe {
-        CreateFileW(
-            PCWSTR(w.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    let h = Handle(h);
-    let mut buf = vec![0u8; 1024];
-    query_streams(h.0, &mut buf)
-}
-
 /// List one directory. `path` must be a full path.
 pub fn list_dir(path: &str) -> Result<Vec<RawEntry>, String> {
     list_dir_streams(path).map(|(e, _, _)| e)
 }
 
-/// List one directory and, from the same handle, the allocation of the
-/// folder's own named streams (`None` when that query failed). The flag is
-/// true when the listing broke off part way (a share dropped, say): the
-/// entries are the ones read before that.
-pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>, bool), String> {
-    let mut p = path.to_string();
-    if !p.starts_with("\\\\") {
-        p = format!("\\\\?\\{p}");
-    }
-    let w = wide(&p);
-    let h = unsafe {
-        CreateFileW(
-            PCWSTR(w.as_ptr()),
-            FILE_LIST_DIRECTORY.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    let h = Handle(h);
-    let mut sbuf = vec![0u8; 1024];
-    let own = query_streams(h.0, &mut sbuf).ok().map(|s| s.named);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut out = Vec::new();
-    let mut first = true;
-    let mut partial = false;
-    loop {
-        let class = if first { FileIdBothDirectoryRestartInfo } else { FileIdBothDirectoryInfo };
-        first = false;
-        let r = unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
-        match r {
-            Ok(()) => parse_dir_info(&buf, &mut out),
-            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
-            Err(e) => {
-                if out.is_empty() {
-                    return Err(e.to_string());
+#[cfg(windows)]
+mod sys {
+    use super::{RawEntry, StreamAlloc, parse_dir_info, parse_stream_info};
+    use crate::win::{Handle, wide};
+    use windows::Win32::Foundation::{
+        ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileStreamInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    /// Ask an open handle for its streams. A folder without named streams
+    /// answers "end of file": that is zero streams, not an error.
+    fn query_streams(h: HANDLE, buf: &mut Vec<u8>) -> Result<StreamAlloc, String> {
+        loop {
+            let r = unsafe {
+                GetFileInformationByHandleEx(
+                    h,
+                    FileStreamInfo,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                )
+            };
+            match r {
+                Ok(()) => return Ok(parse_stream_info(buf)),
+                Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => {
+                    return Ok(StreamAlloc::default());
                 }
-                partial = true;
-                break;
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && buf.len() < (1 << 20) => {
+                    let n = buf.len() * 4;
+                    buf.resize(n, 0);
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
     }
-    Ok((out, own, partial))
+
+    /// Allocated size of every stream of the file or folder at `path` (a full
+    /// path). Opens it for attributes only, without following reparse points.
+    pub fn stream_alloc(path: &str) -> Result<StreamAlloc, String> {
+        let p = if path.starts_with("\\\\") {
+            path.to_string()
+        } else {
+            format!("\\\\?\\{path}")
+        };
+        let w = wide(&p);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let h = Handle(h);
+        let mut buf = vec![0u8; 1024];
+        query_streams(h.0, &mut buf)
+    }
+
+    /// List one directory and, from the same handle, the allocation of the
+    /// folder's own named streams (`None` when that query failed). The flag is
+    /// true when the listing broke off part way (a share dropped, say): the
+    /// entries are the ones read before that.
+    pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>, bool), String> {
+        let mut p = path.to_string();
+        if !p.starts_with("\\\\") {
+            p = format!("\\\\?\\{p}");
+        }
+        let w = wide(&p);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let h = Handle(h);
+        let mut sbuf = vec![0u8; 1024];
+        let own = query_streams(h.0, &mut sbuf).ok().map(|s| s.named);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut out = Vec::new();
+        let mut first = true;
+        let mut partial = false;
+        loop {
+            let class = if first {
+                FileIdBothDirectoryRestartInfo
+            } else {
+                FileIdBothDirectoryInfo
+            };
+            first = false;
+            let r = unsafe {
+                GetFileInformationByHandleEx(
+                    h.0,
+                    class,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                )
+            };
+            match r {
+                Ok(()) => parse_dir_info(&buf, &mut out),
+                Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+                Err(e) => {
+                    if out.is_empty() {
+                        return Err(e.to_string());
+                    }
+                    partial = true;
+                    break;
+                }
+            }
+        }
+        Ok((out, own, partial))
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use super::{FA_DIRECTORY, FA_REPARSE, FA_SPARSE, RawEntry, StreamAlloc};
+    use std::os::unix::fs::MetadataExt;
+
+    /// An identity for a file from its device and inode, for counting hard
+    /// links once (never 0, which means "no identity").
+    pub fn file_id(dev: u64, ino: u64) -> u64 {
+        (ino ^ dev.rotate_left(40)).max(1)
+    }
+
+    /// Size on disk of the file or folder at `path`, without following a link.
+    pub fn stream_alloc(path: &str) -> Result<StreamAlloc, String> {
+        let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        Ok(StreamAlloc {
+            main: md.blocks() * 512,
+            ..Default::default()
+        })
+    }
+
+    /// One entry from its metadata. `parent_dev` is the listed folder's
+    /// device: a folder on another one is a mount point, listed but not
+    /// entered (marked as a link, like a junction on Windows).
+    pub fn raw_entry(name: String, md: &std::fs::Metadata, parent_dev: u64) -> RawEntry {
+        let ft = md.file_type();
+        let alloc = md.blocks() * 512;
+        let mut attrs = 0;
+        if ft.is_dir() {
+            attrs |= FA_DIRECTORY;
+            if md.dev() != parent_dev {
+                attrs |= FA_REPARSE;
+            }
+        } else if ft.is_symlink() {
+            attrs |= FA_REPARSE;
+        }
+        if ft.is_file() && alloc < md.size() {
+            attrs |= FA_SPARSE;
+        }
+        // A folder's own blocks are counted with its listing; a link's
+        // size is the length of the path it holds, which is no file's
+        // content (Windows also lists links as 0 bytes).
+        let content = ft.is_file();
+        RawEntry {
+            name,
+            size: if content { md.size() } else { 0 },
+            alloc: if ft.is_dir() { 0 } else { alloc },
+            mtime: crate::win::unix_to_filetime(md.mtime(), md.mtime_nsec()),
+            attrs,
+            file_id: if ft.is_file() {
+                file_id(md.dev(), md.ino())
+            } else {
+                0
+            },
+        }
+    }
+
+    /// List one directory, with the folder's own size on disk (its blocks).
+    /// The flag is true when the listing broke off part way.
+    pub fn list_dir_streams(path: &str) -> Result<(Vec<RawEntry>, Option<u64>, bool), String> {
+        let here = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        let rd = std::fs::read_dir(path).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut partial = false;
+        for item in rd {
+            let Ok(item) = item else {
+                partial = true;
+                break;
+            };
+            // Gone between the listing and the look: skip it.
+            let Ok(md) = item.path().symlink_metadata() else {
+                continue;
+            };
+            out.push(raw_entry(
+                item.file_name().to_string_lossy().into_owned(),
+                &md,
+                here.dev(),
+            ));
+        }
+        Ok((out, Some(here.blocks() * 512), partial))
+    }
 }
 
 /// State the parallel walkers share.
@@ -257,8 +386,17 @@ pub fn scan_walk_with(root: &str, progress: &Progress, streams: bool) -> Result<
 /// [`scan_walk_with`]; with `ids` every file with a file ID is put in a
 /// link group under that ID, a group of one included, so a later step can
 /// match files by identity (see [`Tree::with_folder`]).
-pub fn scan_walk_opts(root: &str, progress: &Progress, streams: bool, ids: bool) -> Result<Tree, String> {
-    let root = if root.ends_with('\\') { root.to_string() } else { format!("{root}\\") };
+pub fn scan_walk_opts(
+    root: &str,
+    progress: &Progress,
+    streams: bool,
+    ids: bool,
+) -> Result<Tree, String> {
+    let root = if root.ends_with(SEP) {
+        root.to_string()
+    } else {
+        format!("{root}{SEP}")
+    };
 
     // Fail early (and clearly) when the root itself is unreadable.
     list_dir(&root).map_err(|e| format!("cannot read {root}: {e}"))?;
@@ -283,15 +421,19 @@ pub fn scan_walk_opts(root: &str, progress: &Progress, streams: bool, ids: bool)
             Ok((e, own, partial)) => (e, partial, own),
             Err(_) => (Vec::new(), true, Some(0)),
         };
-        let own = if streams { own } else { Some(0) };
+        let own = if streams || !PER_FILE_STREAMS {
+            own
+        } else {
+            Some(0)
+        };
         let mut failed = u64::from(own.is_none());
         let mut fp = path.clone();
-        if !fp.ends_with('\\') {
-            fp.push('\\');
+        if !fp.ends_with(SEP) {
+            fp.push(SEP);
         }
         let base_len = fp.len();
         for e in entries.iter_mut() {
-            if !streams || e.attrs & FA_DIRECTORY != 0 {
+            if !streams || !PER_FILE_STREAMS || e.attrs & FA_DIRECTORY != 0 {
                 continue; // folders report their own streams when listed
             }
             fp.truncate(base_len);
@@ -312,8 +454,8 @@ pub fn scan_walk_opts(root: &str, progress: &Progress, streams: bool, ids: bool)
                     let cid = next_id.fetch_add(1, Ordering::Relaxed);
                     child_ids[k] = cid;
                     let mut cp = path.clone();
-                    if !cp.ends_with('\\') {
-                        cp.push('\\');
+                    if !cp.ends_with(SEP) {
+                        cp.push(SEP);
                     }
                     cp.push_str(&e.name);
                     s.spawn(move |s2| visit(s2, cp, cid, sh));

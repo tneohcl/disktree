@@ -1,5 +1,6 @@
 //! Search queries and CSV export, on a hand-built tree.
 
+#[cfg(windows)]
 use disktree::export::{write_items, write_tree};
 use disktree::kind::node_kinds;
 use disktree::model::{Entry, ScanStats, Tree, TreeBuilder};
@@ -110,6 +111,7 @@ fn bad_queries_say_why() {
     assert_eq!(q(">1.5gb"), q(">1536MB"));
 }
 
+#[cfg(windows)]
 #[test]
 fn real_dates_use_local_midnight() {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -194,6 +196,7 @@ fn names_match_their_own_spelling_whatever_the_letters() {
     assert_eq!(names(&t, "ärger"), ["ÄRGER.txt"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn csv_of_the_whole_tree() {
     let t = tree();
@@ -212,6 +215,7 @@ fn csv_of_the_whole_tree() {
     assert!(text.contains("\"X:\\cache\\clip, \"\"final\"\".mp4\",File,"), "{text}");
 }
 
+#[cfg(windows)]
 #[test]
 fn csv_of_search_results() {
     let t = tree();

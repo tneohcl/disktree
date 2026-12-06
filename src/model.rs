@@ -374,7 +374,10 @@ impl Tree {
                 old_dirs.insert(rel.clone(), nd.alloc);
             }
             for &c in self.children(x) {
-                stack.push((c, format!("{rel}\\{}", self.name(c).to_lowercase())));
+                stack.push((
+                    c,
+                    format!("{rel}{}{}", crate::SEP, crate::name_key(self.name(c))),
+                ));
             }
         }
         // The new contents, parents first.
@@ -387,7 +390,7 @@ impl Tree {
                 if nd.has(flags::DELETED) {
                     continue;
                 }
-                let crel = format!("{rel}\\{}", sub.name(c).to_lowercase());
+                let crel = format!("{rel}{}{}", crate::SEP, crate::name_key(sub.name(c)));
                 let mut e = entry(nd);
                 // The walk sees a folder's streams, not its index.
                 if mft && nd.is_dir() && let Some(&a) = old_dirs.get(&crel) {
@@ -506,7 +509,7 @@ impl Tree {
         &self.exts[self.nodes[i as usize].ext as usize]
     }
 
-    /// Full path, e.g. `C:\Users\me\file.txt`.
+    /// Full path, e.g. `C:\Users\me\file.txt` (`/home/me/file.txt` on Linux).
     pub fn path(&self, i: u32) -> String {
         let mut parts = Vec::new();
         let mut cur = i;
@@ -520,8 +523,8 @@ impl Tree {
         parts.reverse();
         let mut out = String::new();
         for p in parts {
-            if !out.is_empty() && !out.ends_with('\\') {
-                out.push('\\');
+            if !out.is_empty() && !out.ends_with(crate::SEP) {
+                out.push(crate::SEP);
             }
             out.push_str(p);
         }
@@ -551,12 +554,14 @@ impl Tree {
 
     /// The item reached from the root through `names` (as
     /// [`Tree::names_below_root`] gave them), if it is still there. Names
-    /// compare as Windows does, ignoring case.
+    /// compare as the file system does ([`crate::name_key`]): ignoring case
+    /// on Windows, exactly on Linux.
     pub fn find_below_root(&self, names: &[String]) -> Option<u32> {
         let mut cur = self.root;
         for want in names {
+            let want = crate::name_key(want);
             cur = *self.children(cur).iter().find(|&&c| {
-                !self.nodes[c as usize].has(flags::DELETED) && self.name(c).to_lowercase() == want.to_lowercase()
+                !self.nodes[c as usize].has(flags::DELETED) && crate::name_key(self.name(c)) == want
             })?;
         }
         Some(cur)

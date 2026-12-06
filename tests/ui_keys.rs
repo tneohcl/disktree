@@ -10,6 +10,11 @@ use egui_kittest::kittest::Queryable;
 use std::fs;
 use std::time::{Duration, Instant};
 
+/// A path written with `\`, in the platform's own separator.
+fn p(s: String) -> String {
+    s.replace('\\', &disktree::SEP.to_string())
+}
+
 fn app(path: &str) -> Harness<'static, DiskTreeApp> {
     app_with(path, Disk::default())
 }
@@ -63,8 +68,8 @@ fn arrows_walk_the_tree() {
     let d = fixture();
     let root = d.path().to_str().unwrap().to_string();
     let mut h = app(&root);
-    let j = |s: &str| format!("{root}\\{s}");
-    assert_eq!(sel(&h), format!("{root}\\"), "root selected after the scan");
+    let j = |s: &str| p(format!("{root}\\{s}"));
+    assert_eq!(sel(&h), p(format!("{root}\\")), "root selected after the scan");
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
     assert_eq!(sel(&h), j("big"), "largest child first");
     key(&mut h, Key::ArrowRight, Modifiers::NONE); // expand
@@ -81,7 +86,7 @@ fn arrows_walk_the_tree() {
     key(&mut h, Key::End, Modifiers::NONE);
     assert_eq!(sel(&h), j("small"));
     key(&mut h, Key::Home, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\"));
+    assert_eq!(sel(&h), p(format!("{root}\\")));
 }
 
 #[test]
@@ -93,8 +98,8 @@ fn delete_key_asks_and_escape_cancels() {
     assert_eq!(h.state().delete_pending(), None, "the scanned root itself cannot be deleted");
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
     key(&mut h, Key::Delete, Modifiers::NONE);
-    assert_eq!(h.state().delete_pending(), Some((format!("{root}\\big"), false)));
-    h.get_by_label("Move to Recycle Bin");
+    assert_eq!(h.state().delete_pending(), Some((p(format!("{root}\\big")), false)));
+    h.get_by_label(if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" });
     key(&mut h, Key::Escape, Modifiers::NONE);
     assert_eq!(h.state().delete_pending(), None);
     assert!(d.path().join("big").exists(), "nothing deleted");
@@ -108,13 +113,13 @@ fn shift_delete_removes_permanently_after_confirming() {
     let before = files(&h);
     key(&mut h, Key::End, Modifiers::NONE); // "small"
     key(&mut h, Key::Delete, Modifiers::SHIFT);
-    assert_eq!(h.state().delete_pending(), Some((format!("{root}\\small"), true)));
+    assert_eq!(h.state().delete_pending(), Some((p(format!("{root}\\small")), true)));
     h.get_by_label("Delete permanently").click();
     h.run_steps(2);
     wait(&mut h);
     assert!(!d.path().join("small").exists(), "folder deleted on disk");
     assert_eq!(files(&h), before - 1, "and taken out of the tree");
-    assert_eq!(sel(&h), format!("{root}\\"), "selection moves to the parent");
+    assert_eq!(sel(&h), p(format!("{root}\\")), "selection moves to the parent");
 }
 
 /// Click the tree's own row for `label` (the leftmost; the side lists show
@@ -131,9 +136,9 @@ fn clicking_a_row_then_arrows_still_work() {
     let mut h = app(&root);
     click_in_tree(&mut h, "loose.dat");
     h.run_steps(2);
-    assert_eq!(sel(&h), format!("{root}\\loose.dat"));
+    assert_eq!(sel(&h), p(format!("{root}\\loose.dat")));
     key(&mut h, Key::ArrowUp, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\big"));
+    assert_eq!(sel(&h), p(format!("{root}\\big")));
     let _ = egui::Id::unique("unused");
 }
 
@@ -147,7 +152,7 @@ fn shift_delete_as_windows_sends_it() {
     key(&mut h, Key::End, Modifiers::NONE);
     h.event_modifiers(egui::Event::Cut, Modifiers::SHIFT);
     h.run_steps(2);
-    assert_eq!(h.state().delete_pending(), Some((format!("{root}\\small"), true)));
+    assert_eq!(h.state().delete_pending(), Some((p(format!("{root}\\small")), true)));
     key(&mut h, Key::Escape, Modifiers::NONE);
     // Ctrl+C arrives as "copy" and must not open anything.
     h.event_modifiers(egui::Event::Copy, Modifiers::COMMAND);
@@ -182,7 +187,7 @@ fn fast_shift_delete_in_one_frame_still_asks() {
     let root = d.path().to_str().unwrap().to_string();
     let mut h = app(&root);
     key(&mut h, Key::End, Modifiers::NONE);
-    let small = Some((format!("{root}\\small"), true));
+    let small = Some((p(format!("{root}\\small")), true));
     // Shift down, cut, Shift up, all before the frame runs.
     frame(&mut h, vec![Mods(Modifiers::SHIFT), Cut, Mods(Modifiers::NONE)]);
     assert_eq!(h.state().delete_pending(), small, "released before the frame");
@@ -326,7 +331,7 @@ fn ctrl_f_finds_files_and_a_result_click_selects_it() {
     assert!(h.query_by_label_contains("2 items").is_some(), "the count of matches shows");
     h.get_all_by_label("two.bin").last().unwrap().click();
     h.run_steps(2);
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "a clicked result is selected in the tree");
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")), "a clicked result is selected in the tree");
 }
 
 #[test]
@@ -350,18 +355,18 @@ fn f5_keeps_open_folders_and_the_selection() {
     key(&mut h, Key::ArrowRight, Modifiers::NONE); // open big
     key(&mut h, Key::ArrowRight, Modifiers::NONE); // into it
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")));
     fs::write(d.path().join("big").join("three.bin"), vec![5u8; 10]).unwrap();
     key(&mut h, Key::F5, Modifiers::NONE);
     wait(&mut h);
     assert_eq!(files(&h), 5, "it really scanned again");
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "same item selected");
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")), "same item selected");
     assert_eq!(h.get_all_by_label("three.bin").count(), 2, "big is still open (in the tree, and in Largest)");
     // Gone since the scan: the selection falls back to the top.
     fs::remove_file(d.path().join("big").join("two.bin")).unwrap();
     key(&mut h, Key::F5, Modifiers::NONE);
     wait(&mut h);
-    assert_eq!(sel(&h), format!("{root}\\"));
+    assert_eq!(sel(&h), p(format!("{root}\\")));
 }
 
 #[test]
@@ -373,7 +378,7 @@ fn ctrl_f5_scans_only_the_selected_items_folder() {
     key(&mut h, Key::ArrowRight, Modifiers::NONE); // open big
     key(&mut h, Key::ArrowRight, Modifiers::NONE); // into it
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")));
     fs::write(d.path().join("big").join("three.bin"), vec![5u8; 10]).unwrap();
     fs::write(d.path().join("small").join("not_yet.bin"), vec![5u8; 10]).unwrap();
     let scans = h.state().session().generation();
@@ -381,7 +386,7 @@ fn ctrl_f5_scans_only_the_selected_items_folder() {
     wait(&mut h);
     assert_eq!(h.state().session().generation(), scans + 1);
     assert_eq!(files(&h), 5, "big scanned again, small not");
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"), "same item selected");
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")), "same item selected");
     assert_eq!(h.get_all_by_label("three.bin").count(), 2, "big is still open (in the tree, and in Largest)");
     assert!(h.state().notice().is_some_and(|n| n.starts_with("Scanned") && n.contains("again")), "{:?}", h.state().notice());
 }
@@ -393,17 +398,17 @@ fn arrows_follow_the_largest_list_after_a_click_in_it() {
     let mut h = app(&root);
     h.get_all_by_label("two.bin").last().unwrap().click();
     h.run_steps(2);
-    assert_eq!(sel(&h), format!("{root}\\big\\two.bin"));
+    assert_eq!(sel(&h), p(format!("{root}\\big\\two.bin")));
     key(&mut h, Key::Home, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\big\\one.bin"), "the list's first, not the tree's top");
+    assert_eq!(sel(&h), p(format!("{root}\\big\\one.bin")), "the list's first, not the tree's top");
     key(&mut h, Key::End, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\small\\s.txt"), "the list's last");
+    assert_eq!(sel(&h), p(format!("{root}\\small\\s.txt")), "the list's last");
     key(&mut h, Key::ArrowUp, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\loose.dat"));
+    assert_eq!(sel(&h), p(format!("{root}\\loose.dat")));
     // A click in the tree hands the arrows back to the tree.
     click_in_tree(&mut h, "big");
     key(&mut h, Key::Home, Modifiers::NONE);
-    assert_eq!(sel(&h), format!("{root}\\"));
+    assert_eq!(sel(&h), p(format!("{root}\\")));
 }
 
 #[test]
@@ -428,7 +433,8 @@ fn the_toolbar_fits_the_smallest_window() {
         let scan = h.get_by_label_contains("Scan").rect();
         // The path box: the only text box on the Largest files tab.
         let path = h.get_by_role(egui::Role::TextInput).rect();
-        for name in ["Save as CSV", "Run as administrator"] {
+        let names: &[&str] = if cfg!(windows) { &["Save as CSV", "Run as administrator"] } else { &["Save as CSV"] };
+        for &name in names {
             let b = h.get_by_label(name).rect();
             assert!(scan.max.x <= b.min.x && path.max.x <= b.min.x, "{w}: {name} overlaps the path box or Scan");
             assert!(b.max.x <= w, "{w}: {name} is cut off");

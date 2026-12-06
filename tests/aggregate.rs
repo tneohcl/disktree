@@ -2,6 +2,7 @@
 
 use disktree::format;
 use disktree::model::{Entry, NONE, ScanStats, TreeBuilder, extension_of, flags};
+#[cfg(windows)]
 use disktree::scan::{is_drive_root, normalise};
 
 fn file(size: u64, alloc: u64, mtime: u64) -> Entry {
@@ -57,6 +58,7 @@ fn children_sorted_largest_first() {
     assert_eq!(names, ["big", "mid", "small"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn parents_can_be_set_after_children_are_added() {
     // The MFT reader meets children before their parent folders.
@@ -136,6 +138,7 @@ fn extension_rules() {
     assert_eq!(extension_of("weird.thisextensionistoolong"), "");
 }
 
+#[cfg(windows)]
 #[test]
 fn paths_and_ancestry() {
     let mut b = TreeBuilder::new("C:\\");
@@ -161,6 +164,7 @@ fn sort_by_name_then_back() {
     assert_eq!(names, ["A", "b", "c"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn path_normalising() {
     assert!(is_drive_root("C:"));

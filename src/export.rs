@@ -21,8 +21,8 @@ pub fn write_tree(t: &Tree, out: impl Write) -> io::Result<u64> {
     let mut path = String::new();
     while let Some((n, depth_len)) = stack.pop() {
         path.truncate(depth_len);
-        if n != t.root && !path.is_empty() && !path.ends_with('\\') {
-            path.push('\\');
+        if n != t.root && !path.is_empty() && !path.ends_with(crate::SEP) {
+            path.push(crate::SEP);
         }
         path.push_str(t.name(n));
         let nd = t.node(n);

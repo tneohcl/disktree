@@ -4,17 +4,29 @@
 //! after a delete.
 
 use disktree::kind::{Kind, inside_system_folder, node_kinds};
-use disktree::model::{Entry, NONE, ScanStats, TreeBuilder, flags};
+#[cfg(windows)]
+use disktree::model::NONE;
+use disktree::model::{Entry, ScanStats, TreeBuilder, flags};
 use disktree::scan::ScanRequest;
 use disktree::session::{Disk, Event, Session, changed_since_scan};
 use std::fs;
+#[cfg(windows)]
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// A junction on Windows (no admin needed), a symlink on Linux.
+fn junction(link: &std::path::Path, target: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    return Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success();
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link).is_ok();
+}
 
 fn file(size: u64, mtime: u64) -> Entry {
     Entry { size, alloc: size, mtime, ..Default::default() }
 }
 
+#[cfg(windows)]
 #[test]
 fn nothing_inside_the_orphaned_folder_is_real() {
     let mut b = TreeBuilder::new("C:\\");
@@ -42,6 +54,7 @@ fn a_scan_that_starts_inside_a_system_folder_keeps_it_protected() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn extended_network_paths_are_remote() {
     assert!(disktree::win::is_remote("\\\\?\\UNC\\server\\share\\x"));
@@ -105,7 +118,7 @@ fn a_delete_refuses_items_that_changed_since_the_scan() {
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
     fs::rename(&dir, d.path().join("work_moved")).unwrap();
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&dir).arg(&elsewhere).output().unwrap().status.success();
+    let ok = junction(&dir, &elsewhere);
     assert!(ok, "mklink /J (no admin needed)");
 
     let t = s.tree().unwrap();
@@ -130,13 +143,14 @@ fn a_scanned_folder_replaced_by_a_junction_is_refused() {
     let keep = node(&s, "keep.txt");
     assert_eq!(s.action_blocked(keep), None);
     fs::rename(&root, d.path().join("work_moved")).unwrap();
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&root).arg(&elsewhere).output().unwrap().status.success();
+    let ok = junction(&root, &elsewhere);
     assert!(ok);
     assert!(s.action_blocked(keep).unwrap().contains("link"), "the Windows menu uses this check too");
     assert!(s.delete(keep, true).is_err());
     assert_eq!(fs::read(elsewhere.join("keep.txt")).unwrap(), b"someone else's");
 }
 
+#[cfg(windows)]
 #[test]
 fn the_desktop_explorer_starts_programs_for_us() {
     // The route "Restart without administrator rights" takes: Explorer runs
@@ -153,6 +167,7 @@ fn the_desktop_explorer_starts_programs_for_us() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn a_drive_that_does_not_answer_says_why() {
     use disktree::win::drive_problem;
@@ -213,7 +228,7 @@ fn a_saved_scan_catches_a_folder_replaced_by_a_junction_before_it_was_opened() {
     let mut file = Vec::new();
     s.tree().unwrap().save(&mut file, 1, s.root_link()).unwrap();
     fs::rename(&root, d.path().join("work_moved")).unwrap();
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&root).arg(&elsewhere).output().unwrap().status.success();
+    let ok = junction(&root, &elsewhere);
     assert!(ok);
     let saved = disktree::model::Tree::load(&file).unwrap();
     let mut s = Session::new(Disk::default(), || {});
@@ -237,6 +252,7 @@ fn opened(root: &std::path::Path, items: &[(u32, &str, Entry)]) -> Session {
     s
 }
 
+#[cfg(windows)]
 #[test]
 fn an_edited_saved_scan_cannot_name_a_folder_by_another_name() {
     // "work\...\keep.txt" is "work\keep.txt" to Windows; "data." is "data".
@@ -269,7 +285,7 @@ fn an_edited_saved_scan_cannot_go_through_a_junction() {
     let elsewhere = d.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(root.join("j")).arg(&elsewhere).output().unwrap().status.success();
+    let ok = junction(&root.join("j"), &elsewhere);
     assert!(ok);
     let link = Entry { flags: flags::REPARSE, ..Entry::dir() };
     let mut s = opened(&root, &[(0, "j", link), (1, "keep.txt", Entry::file(14, 4096))]);
@@ -307,7 +323,7 @@ fn an_edited_saved_scan_cannot_go_through_a_junction_in_the_scanned_folders_path
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("keep.txt"), b"someone else's").unwrap();
     let link = d.path().join("alias");
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&elsewhere).output().unwrap().status.success();
+    let ok = junction(&link, &elsewhere);
     assert!(ok);
     fs::create_dir(elsewhere.join("inner")).unwrap();
     fs::write(elsewhere.join("inner").join("keep.txt"), b"someone else's").unwrap();
@@ -323,6 +339,7 @@ fn an_edited_saved_scan_cannot_go_through_a_junction_in_the_scanned_folders_path
     assert!(elsewhere.join("keep.txt").exists() && elsewhere.join("inner").join("keep.txt").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn an_edited_saved_scan_cannot_use_a_short_name() {
     // "SYSTEM~1" for "System Volume Information": the system-file check
