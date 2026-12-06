@@ -162,7 +162,7 @@ fn the_not_scanned_filler_is_sized_again_from_the_drive() {
     let mut b = TreeBuilder::new(r"C:\");
     let bd = b.add(R, "b", Entry::dir());
     b.add(bd, "old", file(4096, 1));
-    b.add(R, "[not scanned: system & unreadable]", Entry { size: 40_960, alloc: 40_960, flags: flags::SYNTHETIC, ..Default::default() });
+    b.add(R, disktree::model::UNSCANNED_NAME, Entry { size: 40_960, alloc: 40_960, flags: flags::SYNTHETIC, ..Default::default() });
     let vol = |used: u64| VolumeInfo { total: 1 << 30, free: (1 << 30) - used, cluster: 4096, fs: "NTFS".into() };
     let t = b.finish(ScanStats { mode: ScanMode::Walk, volume: Some(vol(45_056)), ..Default::default() });
     // A folder unreadable before (counted in the filler) is read now.
@@ -171,12 +171,12 @@ fn the_not_scanned_filler_is_sized_again_from_the_drive() {
     s.add(R, "was hidden", file(20_480, 1));
     let u = t.with_folder(find(&t, &["b"]), &s.finish(ScanStats::default()), Some(vol(45_056))).unwrap();
     assert_eq!(u.node(u.root).t_alloc, 45_056, "the drive's used space, not more");
-    let filler = find(&u, &["[not scanned: system & unreadable]"]);
+    let filler = find(&u, &[disktree::model::UNSCANNED_NAME]);
     assert_eq!(u.node(filler).t_alloc, 20_480);
     // Without the drive's numbers the filler is kept as it was.
     let s2 = walk_of_b(&[("old", 4096, 1)]);
     let k = t.with_folder(find(&t, &["b"]), &s2, None).unwrap();
-    assert_eq!(k.node(find(&k, &["[not scanned: system & unreadable]"])).t_alloc, 40_960);
+    assert_eq!(k.node(find(&k, &[disktree::model::UNSCANNED_NAME])).t_alloc, 40_960);
 }
 
 #[test]
@@ -334,13 +334,13 @@ fn the_drive_figures_are_updated_and_a_filler_can_come_back() {
     let t = b.finish(ScanStats { mode: ScanMode::Walk, volume: Some(vol(4096)), ..Default::default() });
     let u = t.with_folder(find(&t, &["b"]), &walk_of_b(&[("old", 4096, 1)]), Some(vol(16_384))).unwrap();
     assert_eq!(u.stats.volume.as_ref().unwrap().used(), 16_384);
-    assert_eq!(u.node(find(&u, &["[not scanned: system & unreadable]"])).t_alloc, 12_288);
+    assert_eq!(u.node(find(&u, &[disktree::model::UNSCANNED_NAME])).t_alloc, 12_288);
     // An MFT tree has no filler; its figures are still updated.
     let mut m = t.clone();
     m.stats.mode = ScanMode::Mft;
     let u = m.with_folder(find(&m, &["b"]), &walk_of_b(&[("old", 4096, 1)]), Some(vol(16_384))).unwrap();
     assert_eq!(u.stats.volume.as_ref().unwrap().used(), 16_384);
-    assert!(u.find_below_root(&["[not scanned: system & unreadable]".to_string()]).is_none());
+    assert!(u.find_below_root(&[disktree::model::UNSCANNED_NAME.to_string()]).is_none());
 }
 
 #[test]

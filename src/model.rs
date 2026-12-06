@@ -14,6 +14,12 @@ pub use saved::Saved;
 /// "No node" marker for parent / index fields.
 pub const NONE: u32 = u32::MAX;
 
+/// Name of the filler row for space the volume reports as used but the scan could not see.
+#[cfg(windows)]
+pub const UNSCANNED_NAME: &str = "[not scanned: system & unreadable]";
+#[cfg(not(windows))]
+pub const UNSCANNED_NAME: &str = "[not scanned: file system overhead & unreadable]";
+
 /// Bit flags on a [`Node`].
 pub mod flags {
     /// Entry is a directory.
@@ -481,7 +487,7 @@ impl Tree {
             let total = t.node(t.root).t_alloc;
             if used > total {
                 let (mut b, _) = TreeBuilder::reopen(t);
-                b.add(TreeBuilder::ROOT, "[not scanned: system & unreadable]", Entry { is_dir: false, size: used - total, alloc: used - total, mtime: 0, flags: flags::SYNTHETIC });
+                b.add(TreeBuilder::ROOT, UNSCANNED_NAME, Entry { is_dir: false, size: used - total, alloc: used - total, mtime: 0, flags: flags::SYNTHETIC });
                 t = b.finish(stats.clone());
             }
         }

@@ -180,7 +180,7 @@ pub fn scan(req: &ScanRequest, progress: &Progress) -> Result<Tree, String> {
                     let (mut b, st) = TreeBuilder::reopen(t);
                     b.add(
                         TreeBuilder::ROOT,
-                        "[not scanned: system & unreadable]",
+                        crate::model::UNSCANNED_NAME,
                         Entry { is_dir: false, size: gap, alloc: gap, mtime: 0, flags: flags::SYNTHETIC },
                     );
                     b.finish(st)
