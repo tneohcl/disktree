@@ -733,7 +733,8 @@ impl DiskTreeApp {
         let Some(t) = self.session.tree() else { return };
         let items = t.without_nested(&self.marked);
         let paths: Vec<String> = items.iter().map(|&n| t.path(n)).collect();
-        let remote = paths.iter().any(|p| win::is_remote(p));
+        // Windows has no Recycle Bin on network drives; Linux can trash there.
+        let remote = cfg!(windows) && paths.iter().any(|p| win::is_remote(p));
         let permanent = perm_key || remote;
         let size: u64 = items.iter().map(|&n| t.node(n).t_alloc).sum();
         let (mut confirm, mut cancel) = (false, false);
@@ -797,7 +798,7 @@ impl DiskTreeApp {
         let Some(t) = self.session.tree() else { return };
         let path = t.path(n);
         let nd = t.node(n);
-        let remote = win::is_remote(&path);
+        let remote = cfg!(windows) && win::is_remote(&path);
         let permanent = perm_key || remote;
         let lower = path.to_ascii_lowercase();
         let system_area = if cfg!(windows) {

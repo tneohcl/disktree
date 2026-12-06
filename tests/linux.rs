@@ -9,7 +9,7 @@ use disktree::model::{Entry, NONE, ScanStats, Tree, TreeBuilder, flags};
 use disktree::scan::{is_drive_root, normalise};
 use disktree::scan::Progress;
 use disktree::walk::scan_walk;
-use disktree::win::{DriveKind, Mount, mount_kind, parse_mounts, unescape_mount};
+use disktree::win::{DriveKind, Mount, delete_path, mount_kind, mounted_inside, parse_mounts, unescape_mount};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 
@@ -179,4 +179,95 @@ fn csv_paths_use_slashes() {
     assert!(lines[1].starts_with("/x,Folder,"), "{}", lines[1]);
     assert!(lines[2].starts_with("/x/shots,Folder,"), "{}", lines[2]);
     assert!(text.contains("\"/x/shots/clip, \"\"final\"\".mp4\",File,"), "{text}");
+}
+
+// From the 2026-12-06 review of the port.
+
+#[test]
+fn a_permanent_delete_never_reaches_another_file_system() {
+    // Mounting needs root, so the check is asked as if the folder's own
+    // device were another one: then everything inside counts as mounted.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("folder");
+    fs::create_dir_all(d.join("sub")).unwrap();
+    fs::write(d.join("sub").join("f"), b"x").unwrap();
+    let dev = fs::metadata(&d).unwrap().dev();
+    assert_eq!(mounted_inside(&d, dev), None, "all on one file system");
+    assert!(mounted_inside(&d, dev.wrapping_add(1)).is_some());
+    assert_eq!(delete_path(d.to_str().unwrap(), true), Ok(true), "a plain folder still deletes");
+}
+
+#[test]
+fn a_name_that_is_not_text_is_never_deleted() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let raw = std::ffi::OsStr::from_bytes(b"bad-\xff");
+    fs::write(root.join(raw), b"raw").unwrap();
+    fs::write(root.join("bad-\u{FFFD}"), b"real").unwrap();
+    let t = scan_walk(root.to_str().unwrap(), &Progress::default()).unwrap();
+    let both = find(&t, "bad-\u{FFFD}");
+    assert_eq!(both.len(), 2, "both are shown, with the same name");
+    for n in both {
+        assert!(delete_path(&t.path(n), true).is_err());
+        assert!(delete_path(&t.path(n), false).is_err());
+    }
+    assert!(root.join(raw).exists() && root.join("bad-\u{FFFD}").exists());
+}
+
+#[test]
+fn a_folder_whose_items_cannot_be_looked_at_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    if disktree::win::is_elevated() {
+        eprintln!("root reads everything; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let locked = root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("f.bin"), vec![0u8; 50_000]).unwrap();
+    // Listed (r) but not entered (no x): every look at an item fails.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+    let t = scan_walk(root.to_str().unwrap(), &Progress::default());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let t = t.unwrap();
+    let n = find(&t, "locked")[0];
+    assert!(t.node(n).has(flags::ERROR), "marked unreadable, not empty");
+    assert!(t.stats.errors >= 1);
+}
+
+#[test]
+fn quotes_go_only_when_they_enclose_the_path() {
+    assert_eq!(normalise("/data/run'"), "/data/run'");
+    assert_eq!(normalise("/data/\"x\""), "/data/\"x\"");
+    assert_eq!(normalise("'/data/a b'"), "/data/a b");
+    assert_eq!(normalise("  \"/data/x\"  "), "/data/x");
+}
+
+#[test]
+fn odd_mount_names_keep_the_other_mounts() {
+    let bytes = b"/dev/sdb1 /mnt/\xff ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n";
+    let m = parse_mounts(&String::from_utf8_lossy(bytes));
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[1].point, "/");
+    // A no-break space is part of the name; only plain spaces separate.
+    let m = parse_mounts("srv:/x /mnt/my\u{a0}disk nfs4 rw 0 0");
+    assert_eq!(m[0].point, "/mnt/my\u{a0}disk");
+    assert_eq!(m[0].fs, "nfs4");
+}
+
+#[test]
+fn a_hard_linked_symlink_counts_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    symlink("x".repeat(300), root.join("a")).unwrap();
+    // link(2) does not follow the symlink: a second name for the link itself.
+    if fs::hard_link(root.join("a"), root.join("b")).is_err() {
+        eprintln!("this file system cannot hard-link a symlink; skipping");
+        return;
+    }
+    let t = scan_walk(root.to_str().unwrap(), &Progress::default()).unwrap();
+    let dups = ["a", "b"].iter().filter(|n| t.node(find(&t, n)[0]).has(flags::LINK_DUP)).count();
+    assert_eq!(dups, 1, "one name counts, the other is marked");
 }
