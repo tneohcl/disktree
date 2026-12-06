@@ -271,3 +271,36 @@ fn a_hard_linked_symlink_counts_once() {
     let dups = ["a", "b"].iter().filter(|n| t.node(find(&t, n)[0]).has(flags::LINK_DUP)).count();
     assert_eq!(dups, 1, "one name counts, the other is marked");
 }
+
+#[test]
+fn a_device_mounted_many_times_is_one_drive() {
+    use disktree::win::{dedupe_with, parse_mountinfo};
+    // A sandbox's view: the host root under /run/host/root, with bind mounts of
+    // parts of it, and a share seen twice.
+    let text = "\
+10 1 252:0 / /run/host/root ro - xfs /dev/mapper/vg-root ro\n\
+11 1 252:0 /home /home ro - xfs /dev/mapper/vg-root ro\n\
+12 1 252:0 /usr/share/icons /run/host/share/icons ro - xfs /dev/mapper/vg-root ro\n\
+13 1 259:6 / /mnt/data ro - xfs /dev/nvme1n1p2 ro\n\
+14 1 259:6 / /run/host/root/mnt/data ro - xfs /dev/nvme1n1p2 ro\n\
+15 1 0:60 / /mnt/nas/home ro - cifs //nas/home ro\n\
+16 1 0:60 / /run/host/root/mnt/nas/home ro - cifs //nas/home ro\n";
+    let info = parse_mountinfo(text);
+    assert_eq!(info[1], ("/home".into(), "252:0".into(), "/home".into()));
+    let mut out: Vec<(String, DriveKind)> = info
+        .iter()
+        .map(|(p, d, _)| (p.clone(), if d == "0:60" { DriveKind::Network } else { DriveKind::Fixed }))
+        .collect();
+    dedupe_with(&mut out, &info);
+    let mut points: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+    points.sort();
+    assert_eq!(points, ["/mnt/data", "/mnt/nas/home", "/run/host/root"]);
+}
+
+#[test]
+fn a_host_drive_in_a_sandbox_is_judged_by_its_real_path() {
+    let efi = Mount { source: "/dev/nvme0n1p1".into(), point: "/run/host/root/boot/efi".into(), fs: "vfat".into() };
+    assert_eq!(mount_kind(&efi), None);
+    let data = Mount { source: "/dev/nvme1n1p2".into(), point: "/run/host/root/mnt/data".into(), fs: "xfs".into() };
+    assert_eq!(mount_kind(&data), Some(DriveKind::Fixed));
+}

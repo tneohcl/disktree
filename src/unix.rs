@@ -164,12 +164,32 @@ pub fn mounts() -> Vec<Mount> {
         .unwrap_or_default()
 }
 
+/// One line of `/proc/self/mountinfo`: (mount point, device major:minor, root).
+/// The root is the part of the device's tree the mount shows, `/` for the whole device.
+pub fn parse_mountinfo(text: &str) -> Vec<(String, String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ').filter(|f| !f.is_empty());
+            let (_id, _parent, dev, root, point) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+            Some((unescape_mount(point), dev.to_string(), unescape_mount(root)))
+        })
+        .collect()
+}
+
+/// A sandbox (Flatpak) shows the host's drives again under this folder.
+const HOST_ROOT: &str = "/run/host/root";
+
 /// Whether a mount is a drive worth showing, and what kind.
 pub fn mount_kind(m: &Mount) -> Option<DriveKind> {
     if PSEUDO_FS.contains(&m.fs.as_str()) {
         return None;
     }
-    let under = |dir: &str| m.point == dir || m.point.starts_with(&format!("{dir}/"));
+    // Judge a host drive seen through a sandbox by its real path.
+    let real = match m.point.strip_prefix(HOST_ROOT) {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => m.point.as_str(),
+    };
+    let under = |dir: &str| real == dir || real.starts_with(&format!("{dir}/"));
     if SKIP_UNDER.iter().any(|d| under(d)) {
         return None;
     }
@@ -190,12 +210,44 @@ pub fn drive_letters(removable: bool) -> Vec<(String, DriveKind)> {
         if kind == DriveKind::Removable && !removable {
             continue;
         }
+        // A single file can be mounted too (a sandbox does it for /etc files): not a drive.
+        if kind != DriveKind::Network && !Path::new(&m.point).is_dir() {
+            out.retain(|(p, _)| *p != m.point);
+            continue;
+        }
         // A later mount on the same point hides the earlier one.
         out.retain(|(p, _)| *p != m.point);
         out.push((m.point, kind));
     }
+    dedupe_by_device(&mut out);
     out.sort_by_key(|(p, k)| (p != "/", *k == DriveKind::Network, p.clone()));
     out
+}
+
+/// A device mounted more than once (bind mounts, a sandbox's copies of the host's
+/// drives) is one drive. Keep the mount that shows the whole device, else the
+/// shortest path.
+fn dedupe_by_device(out: &mut Vec<(String, DriveKind)>) {
+    let Ok(text) = std::fs::read("/proc/self/mountinfo") else { return };
+    dedupe_with(out, &parse_mountinfo(&String::from_utf8_lossy(&text)));
+}
+
+/// [`dedupe_by_device`] on given `parse_mountinfo` lines.
+pub fn dedupe_with(out: &mut Vec<(String, DriveKind)>, info: &[(String, String, String)]) {
+    let find = |p: &str| info.iter().rev().find(|(pt, _, _)| pt == p).cloned();
+    let mut best: std::collections::HashMap<String, (bool, usize, String)> = std::collections::HashMap::new();
+    for (p, _) in out.iter() {
+        let Some((_, dev, root)) = find(p) else { continue };
+        let key = (root != "/", p.len());
+        let better = best.get(&dev).is_none_or(|(w, l, _)| key < (*w, *l));
+        if better {
+            best.insert(dev, (key.0, key.1, p.clone()));
+        }
+    }
+    out.retain(|(p, _)| match find(p) {
+        Some((_, dev, _)) => best.get(&dev).is_some_and(|(_, _, keep)| keep == p),
+        None => true,
+    });
 }
 
 /// The mounted file systems for the drive picker. Network mounts can be
@@ -223,7 +275,7 @@ pub fn probe_drive(root: String, kind: DriveKind) -> Option<DriveInfo> {
         Ok(v) => (Some(v), String::new()),
         Err(e) => (None, drive_problem(&e)),
     };
-    let label = if root == "/" {
+    let label = if root == "/" || root == HOST_ROOT {
         "System".to_string()
     } else {
         Path::new(&root)

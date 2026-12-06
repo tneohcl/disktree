@@ -3098,12 +3098,15 @@ fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Res
     let font = FontId::proportional(13.0);
     let small = FontId::proportional(11.5);
     let letter = d.root.trim_end_matches('\\');
+    // The name starts after the drive letter ("C:") or mount point, which is longer on Linux.
+    let letter_w = p.layout_no_wrap(letter.to_owned(), FontId::proportional(14.0), pal().text).size().x;
+    let name_x = (letter_w + 10.0).max(30.0);
     p.text(r.left_top(), egui::Align2::LEFT_TOP, letter, FontId::proportional(14.0), pal().text);
     let net = d.kind == win::DriveKind::Network;
     // Leave room for "NN% used" on the right; long share paths are cut.
-    let name = elide(p, &drive_name(d), &font, r.width() - 30.0 - 80.0).unwrap_or_default();
+    let name = elide(p, &drive_name(d), &font, r.width() - name_x - 80.0).unwrap_or_default();
     p.text(
-        r.left_top() + Vec2::new(30.0, 0.0),
+        r.left_top() + Vec2::new(name_x, 0.0),
         egui::Align2::LEFT_TOP,
         name,
         font,
