@@ -216,7 +216,7 @@ What is different:
 
 - **One scanner:** the parallel directory walk (`symlink_metadata`, never following symlinks). There is no MFT reader, no stream query and no admin mode: no Run as administrator button or badge, and the Options menu has only the scan-file items.
 - **Sizes:** size on disk is `st_blocks` × 512, so sparse files count only their written blocks. Hard links are counted once by device and inode. The walk stays on the file system it started on: a mount point inside the scanned folder is listed as a link, not entered.
-- **Drives:** the start screen lists mounts from `/proc/self/mounts` with `statvfs` sizes, `/` first. Kernel and memory file systems (proc, sysfs, tmpfs, squashfs, overlay, ...) and places like `/proc`, `/run/user`, `/snap` and `/boot/efi` are left out. NFS, SMB, sshfs and 9p mounts are shown as network drives; mounts under `/media` and `/run/media` as removable.
+- **Drives:** the start screen lists mounts from `/proc/self/mountinfo` with `statvfs` sizes, `/` first, then your **Home** folder. A device mounted more than once (bind mounts) is one entry. Kernel and memory file systems (proc, sysfs, tmpfs, squashfs, overlay, ...) and places like `/proc`, `/run/user`, `/snap` and `/boot/efi` are left out. NFS, SMB, sshfs and 9p mounts are shown as network drives; mounts under `/media` and `/run/media` as removable.
 - **Delete** moves items to the freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`), network mounts included, with the same confirmation dialogs; Shift+Delete deletes permanently. A permanent delete is refused for a mounted drive or a folder with a drive mounted inside it (the scan never looked there), and any delete is refused for an item whose name, or a folder's above it, is not valid text on disk (it is shown with the replacement character U+FFFD, so the path could name another item).
 - **Unreadable folders:** a folder that can be listed but whose items cannot be looked at (no `x` permission) is marked unreadable, not shown as empty.
 - **Open folder** (instead of Show in Explorer) runs `xdg-open` on the item's folder. There is no shell right-click menu; right-click shows disktree's own menu.
@@ -224,6 +224,23 @@ What is different:
 - **Fonts:** egui's built-in fonts, with plain-text markers instead of icons.
 - **Settings** are kept in `~/.config/disktree/layout.txt` (or under `$XDG_CONFIG_HOME`), and a crash log goes to `~/.config/disktree/crash.log`.
 - **Names** are case-sensitive, as on the file system.
+
+### Flatpak
+
+The repository has a Flatpak manifest, `packaging/flatpak/io.github.tneohcl.Disktree.yml`. It is not on Flathub; build and install it yourself (Freedesktop runtime 26.08 and its Rust extension are fetched from Flathub):
+
+```sh
+flatpak run org.flatpak.Builder --user --install --force-clean --install-deps-from=flathub --state-dir=.flatpak-builder build-flatpak packaging/flatpak/io.github.tneohcl.Disktree.yml
+flatpak run io.github.tneohcl.Disktree
+```
+
+The crates are built offline from `packaging/flatpak/cargo-sources.json`. After any change to `Cargo.lock`, regenerate it with [flatpak-cargo-generator](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo): `python flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json`.
+
+In the sandbox:
+
+- **Read-only.** The app gets `--filesystem=host:ro` and no network, so scanning works but Delete does not.
+- **Your system** is the **System** entry, `/run/host/root`; its folders appear under that path. Drives under `/mnt`, `/media` and your home folder appear as usual.
+- **Not visible by default:** other Flatpak apps' data (`~/.var/app`) and the user Flatpak repository (`~/.local/share/flatpak`). To scan them, add `~/.var/app:ro` and `xdg-data/flatpak:ro` under Filesystem in Flatseal (or `flatpak override --user --filesystem='~/.var/app:ro' --filesystem=xdg-data/flatpak:ro io.github.tneohcl.Disktree`).
 
 ## License
 
