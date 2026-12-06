@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=disktree
+GenericName=Disk Space Analyser
+Comment=See what takes up the space on a drive
+Exec=disktree
+Icon=io.github.tneohcl.Disktree
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disk;space;usage;treemap;storage;

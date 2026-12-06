@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.tneohcl.Disktree</id>
+  <name>disktree</name>
+  <summary>Fast, read-only disk space analyser</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.tneohcl">
+    <name>ODCS App Studio</name>
+  </developer>
+  <description>
+    <p>Point disktree at a drive and see within seconds what takes up the space. Scanning only reads.</p>
+    <ul>
+      <li>Folder tree sortable by size, size on disk, file count and date</li>
+      <li>Treemap coloured by file kind, with zoom</li>
+      <li>Search by name, path, size, date or type across the whole scan</li>
+      <li>Largest files and file types, CSV export, saved scans</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.tneohcl.Disktree.desktop</launchable>
+  <url type="homepage">https://github.com/tneohcl/disktree</url>
+  <url type="bugtracker">https://github.com/tneohcl/disktree/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/tneohcl/disktree/master/docs/screenshots/dark.png</image>
+      <caption>Folder tree, largest files and treemap of a made-up drive</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/tneohcl/disktree/master/docs/screenshots/search.png</image>
+      <caption>Searching for video files over 5 GB</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-06"/>
+  </releases>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+</component>
