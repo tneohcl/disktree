@@ -6,6 +6,7 @@ use disktree::scan::Progress;
 use disktree::walk::scan_walk;
 use std::fs;
 use std::path::Path;
+#[cfg(windows)]
 use std::process::Command;
 
 fn write(p: &Path, n: usize) {
@@ -16,6 +17,7 @@ fn find(t: &Tree, name: &str) -> Vec<u32> {
     (0..t.nodes.len() as u32).filter(|&i| t.name(i) == name).collect()
 }
 
+#[cfg(windows)]
 fn make_junction(link: &Path, target: &Path) -> bool {
     Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -69,6 +71,7 @@ fn walk_counts_hard_links_once() {
     assert!(t.node(big).alloc >= 100_000);
 }
 
+#[cfg(windows)]
 #[test]
 fn walk_does_not_follow_junctions() {
     let tmp = tempfile::tempdir().unwrap();
@@ -99,8 +102,12 @@ fn walk_does_not_follow_directory_symlinks() {
     let real = root.join("real");
     fs::create_dir(&real).unwrap();
     write(&real.join("x.bin"), 1234);
-    // Needs Developer Mode or admin; skip quietly when not allowed.
-    if std::os::windows::fs::symlink_dir(&real, root.join("sym")).is_err() {
+    // On Windows this needs Developer Mode or admin; skip quietly when not allowed.
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&real, root.join("sym"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&real, root.join("sym"));
+    if made.is_err() {
         eprintln!("symlink creation not permitted here; skipping");
         return;
     }

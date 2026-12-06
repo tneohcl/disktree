@@ -112,7 +112,17 @@ impl Query {
                     .split(';')
                     .filter(|s| !s.is_empty())
                     .map(|s| {
-                        let mut p: Vec<char> = s.chars().map(|c| if c == '/' { '\\' } else { self::lower(c) }).collect();
+                        // Either slash stands for the path separator.
+                        let mut p: Vec<char> = s
+                            .chars()
+                            .map(|c| {
+                                if c == '/' || c == '\\' {
+                                    crate::SEP
+                                } else {
+                                    self::lower(c)
+                                }
+                            })
+                            .collect();
                         // A plain word matches anywhere in the name.
                         if !p.contains(&'*') && !p.contains(&'?') {
                             p.insert(0, '*');

@@ -1,8 +1,8 @@
 //! What the window remembers between runs: its place and size, the pane
 //! shares, how the lists are sorted, the last search and the scan options.
 //! Kept as `key=value` lines in
-//! `%APPDATA%\disktree\layout.txt`; a missing or damaged file just means
-//! the defaults.
+//! `%APPDATA%\disktree\layout.txt` (on Linux `~/.config/disktree/layout.txt`);
+//! a missing or damaged file just means the defaults.
 
 use crate::treemap::Weight;
 use std::path::{Path, PathBuf};
@@ -80,9 +80,9 @@ const SORTS: [(SortCol, &str); 5] = [
 ];
 
 impl Layout {
-    /// `%APPDATA%\disktree\layout.txt`.
+    /// `layout.txt` in [`config_dir`].
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("disktree").join("layout.txt"))
+        config_dir().map(|d| d.join("layout.txt"))
     }
 
     pub fn load(path: &Path) -> Layout {
@@ -182,12 +182,34 @@ impl Layout {
     }
 }
 
+/// disktree's own settings folder: `%APPDATA%\disktree` on Windows,
+/// `$XDG_CONFIG_HOME/disktree` (normally `~/.config/disktree`) on Linux.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("disktree"));
+    }
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| Path::new(d).is_absolute())
+        .map(PathBuf::from);
+    xdg.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("disktree"))
+}
+
 /// True when at least part of `p` lies on a monitor that exists now (a
 /// window saved on a monitor that was unplugged would open off-screen).
+#[cfg(windows)]
 pub fn on_a_monitor(p: &Placement) -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
     // The title bar's middle is what the user needs to reach.
     let r = RECT { left: (p.x + p.w * 0.25) as i32, top: p.y as i32, right: (p.x + p.w * 0.75) as i32, bottom: (p.y + 30.0) as i32 };
     !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+/// On Linux the monitors cannot be asked before the window exists (and on
+/// Wayland a window cannot place itself): a place with the title bar on
+/// the positive side of the desktop is taken.
+#[cfg(unix)]
+pub fn on_a_monitor(p: &Placement) -> bool {
+    p.x + p.w * 0.75 > 0.0 && p.y >= 0.0 && p.w > 0.0 && p.h > 0.0
 }

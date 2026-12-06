@@ -1,6 +1,6 @@
 # disktree
 
-A fast disk space analyser for Windows, written in Rust. Scanning only reads.
+A fast disk space analyser for Windows, written in Rust, with a Linux build too (see [Linux](#linux)). Scanning only reads.
 Point it at a drive and see within seconds what takes up the space.
 
 ![disktree, dark appearance: folder tree, largest files and treemap of a made-up 4 TB drive](docs/screenshots/dark.png)
@@ -139,6 +139,7 @@ cargo test --release
 | `tests/layout.rs` | The layout file reads back the same, a missing or damaged file gives the defaults, and the window restores a layout and writes changes. |
 | `tests/theme.rs` | Light and dark follow the system theme; text, warnings and the accent meet WCAG contrast in both palettes. |
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. Explorer's "Scan with disktree" command, with a clicked drive (`"C:\"` arrives as `C:"`) or folder filled in, reaches the scan as that drive or folder. |
+| `tests/linux.rs` | Linux only, on a scratch folder: symlink loops (to the root, to `.`, dangling) listed but not followed, size on disk equal to `st_blocks` × 512, a sparse file counted by its blocks, hard links counted once. `/proc/self/mounts` lines parsed and unescaped (` `), and which mounts count as drives. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
 `examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance; `SEARCH="*.mov"` shows the Search tab with that query run. Its screenshots show real file names, so keep them local. The README screenshots come from a made-up scan instead:
@@ -180,6 +181,7 @@ src/kind.rs      kinds of file (by extension, and Windows' own files by place)
 src/search.rs    search queries (wildcards, path, size, date, type)
 src/export.rs    CSV of a scan or of search results
 src/win.rs       elevation, drives, volume info, Explorer, time, Save As dialog
+src/unix.rs      the same for Linux (built as `win` there): mounts, statvfs, xdg-open, Trash, zenity
 src/ui/          egui window (app.rs), light and dark palettes, remembered layout, Windows fonts and icons
 src/shellmenu.rs the Windows Explorer right-click menu
 src/bin/disktree-cli.rs
@@ -188,6 +190,30 @@ src/bin/disktree-cli.rs
 ## Network drives
 
 Mapped drives and `\server\share` paths are scanned with the directory walk, using 64 threads, because each folder is a network round trip. A share with 43k items took 44 s, one with 180k items about 3 min, and a 110 TB share with 6.3 million files and 460k folders 72 min. The per-file stream query is skipped there. The share's free space belongs to the whole server volume, so it is not compared with what was found. An elevated disktree does not see drives that were mapped without elevation.
+
+## Linux
+
+The same window and CLI build on Linux (tested on Ubuntu 26.04 in WSL, window shown through WSLg). Windows-only code sits behind `#[cfg(windows)]`; `src/unix.rs` gives Linux the same functions.
+
+```sh
+sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0   libwayland-dev libx11-dev libxcursor1 libxrandr2 libxi6 libgl1 libegl1 fonts-dejavu-core
+cargo build --release
+./target/release/disktree ~/Projects
+./target/release/disktree-cli / --top 20
+cargo test --release
+```
+
+What is different:
+
+- **One scanner:** the parallel directory walk (`symlink_metadata`, never following symlinks). There is no MFT reader, no stream query and no admin mode: no Run as administrator button or badge, and the Options menu has only the scan-file items.
+- **Sizes:** size on disk is `st_blocks` × 512, so sparse files count only their written blocks. Hard links are counted once by device and inode. The walk stays on the file system it started on: a mount point inside the scanned folder is listed as a link, not entered.
+- **Drives:** the start screen lists mounts from `/proc/self/mounts` with `statvfs` sizes, `/` first. Kernel and memory file systems (proc, sysfs, tmpfs, squashfs, overlay, ...) and places like `/proc`, `/run/user`, `/snap` and `/boot/efi` are left out. NFS, SMB, sshfs and 9p mounts are shown as network drives; mounts under `/media` and `/run/media` as removable.
+- **Delete** moves items to the freedesktop Trash (`~/.local/share/Trash`), with the same confirmation dialogs; Shift+Delete deletes permanently.
+- **Open folder** (instead of Show in Explorer) runs `xdg-open` on the item's folder. There is no shell right-click menu; right-click shows disktree's own menu.
+- **Save dialogs** use `zenity` or `kdialog` when one is installed; otherwise the file goes to `~/Downloads`.
+- **Fonts:** egui's built-in fonts, with plain-text markers instead of icons.
+- **Settings** are kept in `~/.config/disktree/layout.txt` (or under `$XDG_CONFIG_HOME`), and a crash log goes to `~/.config/disktree/crash.log`.
+- **Names** are case-sensitive, as on the file system.
 
 ## License
 

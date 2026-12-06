@@ -193,6 +193,7 @@ fn the_root_a_file_or_a_deleted_folder_cannot_be_scanned_on_its_own() {
     assert!(t.with_folder(a, &sub, None).is_err());
 }
 
+#[cfg(windows)]
 #[test]
 fn a_tree_with_a_folder_scanned_again_saves_and_loads() {
     let t = again(&linked(false, ScanMode::Walk), &[("y", 100_000, 42)]);

@@ -1,5 +1,7 @@
 //! NTFS FILE record parsing on hand-built records (no volume access needed).
 
+#![cfg(windows)]
+
 use disktree::mft::{self, FileRec, NS_DOS, NS_WIN32, NS_WIN32_DOS, Run, apply_fixup, decode_runs, parse_record};
 use disktree::model::{ScanStats, flags};
 

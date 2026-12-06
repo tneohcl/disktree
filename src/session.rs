@@ -1,5 +1,6 @@
 //! Everything the window does to the disk, apart from drawing it: scanning,
-//! deleting, and watching an item after a command from the Windows menu.
+//! deleting, and watching an item after a command from the Windows menu
+//! (Windows only; Linux has no such menu).
 //!
 //! The session owns the scanned [`Tree`]. Work runs on worker threads and
 //! its results come back through [`Session::poll`], which applies them to
@@ -20,6 +21,43 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// Whether metadata (read without following links) is of a link: a
+/// junction, symbolic link or mount point on Windows, a symbolic link on
+/// Linux.
+#[cfg(windows)]
+fn md_is_link(md: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    md.file_attributes() & 0x400 != 0
+}
+#[cfg(unix)]
+fn md_is_link(md: &std::fs::Metadata) -> bool {
+    md.file_type().is_symlink()
+}
+
+/// Whether metadata (read without following links) is of a folder, as the
+/// scanners list it (on Windows a junction to a folder is a folder).
+#[cfg(windows)]
+fn md_is_dir(md: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    md.file_attributes() & 0x10 != 0
+}
+#[cfg(unix)]
+fn md_is_dir(md: &std::fs::Metadata) -> bool {
+    md.file_type().is_dir()
+}
+
+/// Last modified, as a FILETIME (the unit the tree keeps).
+#[cfg(windows)]
+fn md_mtime(md: &std::fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    md.last_write_time()
+}
+#[cfg(unix)]
+fn md_mtime(md: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    crate::win::unix_to_filetime(md.mtime(), md.mtime_nsec())
+}
+
 /// Why the item at `n`'s path no longer looks like the one scanned, if it
 /// does not: it is gone, a file became a folder (or back), or a folder on
 /// the way to it became a link (junction) since the scan. A path cannot prove
@@ -27,8 +65,6 @@ use std::time::{Duration, Instant};
 /// put in place of a folder. `root_was_link`: whether the scanned folder
 /// itself was a link when the scan finished ([`is_link`]).
 pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'static str> {
-    use std::os::windows::fs::MetadataExt;
-    const FA_REPARSE: u32 = 0x400;
     if n == t.root || is_link(&t.path(t.root)) != root_was_link {
         return Some("the scanned folder itself became a link (or stopped being one) since the scan; rescan");
     }
@@ -39,10 +75,10 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some("it is no longer where the scan found it; rescan"),
             Err(_) => return Some("it could not be checked on disk; rescan"),
         };
-        if md.file_attributes() & FA_REPARSE != 0 && !nd.has(flags::REPARSE) {
+        if md_is_link(&md) && !nd.has(flags::REPARSE) {
             return Some("a folder on its path became a link since the scan; rescan");
         }
-        if a == n && (md.file_attributes() & 0x10 != 0) != nd.is_dir() {
+        if a == n && md_is_dir(&md) != nd.is_dir() {
             return Some("it changed on disk since the scan; rescan");
         }
     }
@@ -57,8 +93,8 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
 /// So the path is the item the tree describes, by its real name, and the
 /// system-file check (which goes by names) sees what a fresh scan sees.
 /// Links themselves are not deleted from a saved scan.
+#[cfg(windows)]
 pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
-    use std::os::windows::fs::MetadataExt;
     const RESCAN: &str = "its path on disk is not exactly the one saved (a link, short name or another spelling); rescan to delete it";
     let path = t.path(n);
     let want = verbatim(&path);
@@ -67,7 +103,7 @@ pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
         return Some("a name in its path is one Windows reads differently; rescan to delete it");
     }
     match std::fs::symlink_metadata(&path) {
-        Ok(md) if md.file_attributes() & 0x400 != 0 => return Some("it is a link; rescan to delete it"),
+        Ok(md) if md_is_link(&md) => return Some("it is a link; rescan to delete it"),
         Ok(_) => {}
         Err(_) => return Some(RESCAN),
     }
@@ -89,7 +125,35 @@ pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
     None
 }
 
+/// On Linux: the item's path must be exactly its real path, with no
+/// symbolic link anywhere on the way (the scanned folder included) and no
+/// `.` or `..`, so the path is the item the tree describes. Links
+/// themselves are not deleted from a saved scan.
+#[cfg(unix)]
+pub fn unsafe_in_saved_scan(t: &Tree, n: u32) -> Option<&'static str> {
+    const RESCAN: &str = "its path on disk is not exactly the one saved (a link on the way, or another spelling); rescan to delete it";
+    let path = t.path(n);
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md_is_link(&md) => return Some("it is a link; rescan to delete it"),
+        Ok(_) => {}
+        Err(_) => return Some(RESCAN),
+    }
+    let Ok(real) = std::fs::canonicalize(&path) else {
+        return Some(RESCAN);
+    };
+    let want = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path.as_str()
+    };
+    if real.to_string_lossy() != want {
+        return Some(RESCAN);
+    }
+    None
+}
+
 /// `path` in the `\\?\` form Windows gives final paths in.
+#[cfg(windows)]
 fn verbatim(path: &str) -> String {
     if path.starts_with(r"\\?\") {
         path.to_string()
@@ -102,6 +166,7 @@ fn verbatim(path: &str) -> String {
 
 /// A name Windows takes as it is: no trailing dot or space, no wildcard or
 /// control character, not a device name (`CON`, `NUL`, `COM1`, ...).
+#[cfg(windows)]
 fn windows_name(s: &str) -> bool {
     let base = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -111,8 +176,10 @@ fn windows_name(s: &str) -> bool {
 
 /// Whether `path` is itself a link (junction, symbolic link, mount point).
 pub fn is_link(path: &str) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|md| md.file_attributes() & 0x400 != 0)
+    // On Linux a trailing `/` (as the scanned folder's path has) makes even
+    // lstat follow a link: ask about the name itself.
+    let path = if cfg!(unix) && path.len() > 1 { path.trim_end_matches('/') } else { path };
+    std::fs::symlink_metadata(path).is_ok_and(|md| md_is_link(&md))
 }
 
 /// What a check of a path on disk found.
@@ -172,8 +239,15 @@ impl Default for Disk {
 /// disk, walk it, and build the tree with its new contents, with a line for
 /// the user.
 #[allow(clippy::too_many_arguments)]
-fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, drive_figures: bool, progress: &Progress) -> Result<(Tree, String), String> {
-    use std::os::windows::fs::MetadataExt;
+fn rescan(
+    snap: &Tree,
+    n: u32,
+    root_link: bool,
+    path: &str,
+    skip_streams: bool,
+    drive_figures: bool,
+    progress: &Progress,
+) -> Result<(Tree, String), String> {
     if let Some(why) = changed_since_scan(snap, n, root_link) {
         return Err(why.to_string());
     }
@@ -193,7 +267,7 @@ fn rescan(snap: &Tree, n: u32, root_link: bool, path: &str, skip_streams: bool, 
     // The walk does not date the folder it starts from.
     if let Ok(md) = std::fs::metadata(path) {
         let r = sub.root as usize;
-        sub.nodes[r].mtime = md.last_write_time();
+        sub.nodes[r].mtime = md_mtime(&md);
     }
     let volume = snap.stats.volume.as_ref().filter(|_| drive_figures).and_then(|_| crate::win::volume_info(&snap.path(snap.root)));
     let tree = snap.with_folder(n, &sub, volume)?;

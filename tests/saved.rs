@@ -50,7 +50,7 @@ fn a_saved_scan_opens_as_it_was() {
 
 #[test]
 fn a_stopped_scan_keeps_its_note_and_volume() {
-    let mut b = TreeBuilder::new("X:\\");
+    let mut b = TreeBuilder::new(if cfg!(windows) { "X:\\" } else { "/x" });
     b.add(0, "f", Entry::file(10, 4096));
     let mut t = b.finish(ScanStats::default());
     t.stats.stopped = true;

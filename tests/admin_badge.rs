@@ -2,6 +2,8 @@
 //! one item, "Restart without administrator rights". Nothing else is added
 //! to the top bar. (The item itself is not clicked: it would close the test.)
 
+#![cfg(windows)]
+
 use disktree::ui::DiskTreeApp;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;

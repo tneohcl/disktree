@@ -2,7 +2,7 @@
 name = "disktree"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, read-only disk space analyser for Windows: NTFS MFT reader, folder tree and treemap"
+description = "Fast, read-only disk space analyser for Windows and Linux: NTFS MFT reader, folder tree and treemap"
 license = "MIT"
 default-run = "disktree"
 
@@ -24,6 +24,8 @@ eframe = "0.38.0"
 egui_extras = "0.38.0"
 rayon = "1.12.0"
 raw-window-handle = "0.6.2"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WNet",
@@ -43,6 +45,10 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+trash = "5"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }

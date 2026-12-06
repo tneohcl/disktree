@@ -16,7 +16,10 @@ fn streamed_drives_are_the_same_drives() {
             Err(e) => panic!("{e:?} after {:?}", t0.elapsed()),
         }
     }
+    let mut all = all;
     got.sort();
+    all.sort();
     assert_eq!(got, all);
-    assert!(all.iter().any(|r| r == "C:\\"));
+    let system = if cfg!(windows) { "C:\\" } else { "/" };
+    assert!(all.iter().any(|r| r == system));
 }

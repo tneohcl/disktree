@@ -3,6 +3,8 @@
 //! by starting the non-elevated `disktree-cli --print-args` helper, which
 //! parses its command line with the same Rust runtime as `disktree.exe`.
 
+#![cfg(windows)]
+
 use disktree::win::{command_line, quote_arg};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
