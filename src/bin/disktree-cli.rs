@@ -87,7 +87,10 @@ fn main() {
     }
     let root = t.node(t.root);
     println!("path        {}", t.path(t.root));
+    #[cfg(windows)]
     println!("mode        {}  (elevated: {})", t.stats.mode.label(), disktree::win::is_elevated());
+    #[cfg(not(windows))]
+    println!("mode        {}", t.stats.mode.label());
     if let Some(n) = &t.stats.note {
         println!("note        {n}");
     }
@@ -105,8 +108,10 @@ fn main() {
     if let Some(v) = &t.stats.volume {
         let used = v.used();
         let diff = counted as f64 - used as f64;
+        let vol_label = if cfg!(windows) { "windows" } else { "volume" };
         println!(
-            "windows     used {} of {} ({}), cluster {}",
+            "{:<11} used {} of {} ({}), cluster {}",
+            vol_label,
             bytes(used),
             bytes(v.total),
             v.fs,
