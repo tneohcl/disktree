@@ -11,7 +11,10 @@ Point it at a drive and see within seconds what takes up the space.
 
 The screenshots show a made-up drive (`examples/demo_scan.rs`), not a real one.
 
-**Download:** `disktree.exe` from [Releases](https://github.com/tneohcl/disktree/releases). It is one file with nothing to install; Windows 10 or 11, 64-bit.
+**Download** from [Releases](https://github.com/tneohcl/disktree/releases):
+
+- **Windows:** `disktree.exe`, one file with nothing to install; Windows 10 or 11, 64-bit.
+- **Linux:** `disktree-<version>-linux-x86_64.tar.gz`; unpack it and run `./disktree`. It needs 64-bit x86 with glibc 2.30 or newer (most distributions from about 2020 on). To build it yourself, see [Linux](#linux).
 
 - **Start screen:** one card per drive (local, then network) with how full it is; click one to scan. While the first scan runs, a progress card shows the phase, the count so far and a Stop button.
 - **Look:** Windows' own Segoe UI font and Segoe Fluent icons (folder and file icons, chevron expanders), loaded from `C:\Windows\Fonts`; nothing is bundled. If the fonts are missing, egui's font and plain-text markers are used. Light or dark follows Windows' app mode (Settings > Personalisation > Colours), also while the window is open; both palettes keep text at 4.5:1 contrast or better. Scan options (walk folders, quick walk) are in the gear menu.
