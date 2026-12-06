@@ -5,6 +5,7 @@
 //!
 //! A path of `-` starts with no scan (the start screen). THEME=light renders
 //! the light appearance. SEARCH="query" shows the Search tab with it run.
+//! DEMO=1 hides the saved-scan mark (screenshots of `examples/demo_scan.rs`).
 
 use eframe::egui;
 use egui_kittest::Harness;
@@ -36,6 +37,11 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     harness.run_steps(4);
+    // DEMO=1: a README shot of the made-up demo scan, without the saved-scan mark.
+    if std::env::var("DEMO").is_ok() {
+        harness.state_mut().hide_saved_mark();
+        harness.run_steps(2);
+    }
     // SEARCH="*.mov >1GB" shows the Search tab with that query run.
     if let Ok(q) = std::env::var("SEARCH") {
         harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);

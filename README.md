@@ -3,6 +3,16 @@
 A fast disk space analyser for Windows, written in Rust. Scanning only reads.
 Point it at a drive and see within seconds what takes up the space.
 
+![disktree, dark appearance: folder tree, largest files and treemap of a made-up 4 TB drive](docs/screenshots/dark.png)
+
+| Light appearance | Search |
+|---|---|
+| ![disktree, light appearance](docs/screenshots/light.png) | ![disktree, searching for video files over 5 GB](docs/screenshots/search.png) |
+
+The screenshots show a made-up drive (`examples/demo_scan.rs`), not a real one.
+
+**Download:** `disktree.exe` from [Releases](https://github.com/tneohcl/disktree/releases). It is one file with nothing to install; Windows 10 or 11, 64-bit.
+
 - **Start screen:** one card per drive (local, then network) with how full it is; click one to scan. While the first scan runs, a progress card shows the phase, the count so far and a Stop button.
 - **Look:** Windows' own Segoe UI font and Segoe Fluent icons (folder and file icons, chevron expanders), loaded from `C:\Windows\Fonts`; nothing is bundled. If the fonts are missing, egui's font and plain-text markers are used. Light or dark follows Windows' app mode (Settings > Personalisation > Colours), also while the window is open; both palettes keep text at 4.5:1 contrast or better. Scan options (walk folders, quick walk) are in the gear menu.
 - **Folder tree:** sortable by name, size, size on disk, file count and last modified, with "% of parent" bars.
@@ -129,7 +139,14 @@ cargo test --release
 | `tests/relaunch.rs` | Argument quoting for the admin restart, without UAC. `C:\`, paths with spaces, trailing backslashes and quotes go through `CommandLineToArgvW` and through a real child process and come back unchanged. Explorer's "Scan with disktree" command, with a clicked drive (`"C:\"` arrives as `C:"`) or folder filled in, reaches the scan as that drive or folder. |
 | `tests/mft.rs` | Hand-built FILE records: update-sequence fix-up and torn records, data-run decoding (negative and sparse runs), resident and non-resident data, named streams, sparse and compressed sizes, free records. Also extension records merged into their base, extension records of `$MFT` itself (raw base reference ≠ 0), and the tree built from records (links, junction, stale parent → orphan). |
 
-`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance; `SEARCH="*.mov"` shows the Search tab with that query run. Its screenshots show real file names, so keep them local.
+`examples/shot.rs` renders the real window off-screen (egui_kittest + wgpu) to a PNG. It can also replay maximize, splitter drag and restore, or open the drive picker. A path of `-` shows the start screen; `THEME=light` renders the light appearance; `SEARCH="*.mov"` shows the Search tab with that query run. Its screenshots show real file names, so keep them local. The README screenshots come from a made-up scan instead:
+
+```powershell
+cargo run --release --example demo_scan -- demo.dtree
+$env:DEMO = 1; cargo run --release --example shot -- demo.dtree docs\screenshots\dark.png 1360 860 1.25 4
+```
+
+`DEMO=1` hides the "saved scan" mark. Set `APPDATA` to an empty folder for the run, so your own remembered layout and search are not used.
 
 `verify.ps1` compares real scans of C:, D: and E: with the used space Windows reports. Run it elevated. It only reads.
 

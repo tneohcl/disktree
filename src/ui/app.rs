@@ -395,6 +395,12 @@ impl DiskTreeApp {
         self.notice.as_ref().map(|n| n.0.clone())
     }
 
+    /// Hide the "Saved scan ... may be out of date" mark (README screenshots
+    /// of the made-up demo scan, `examples/demo_scan.rs`).
+    pub fn hide_saved_mark(&mut self) {
+        self.saved_from = None;
+    }
+
     /// The scanned tree and the work running on it.
     pub fn session(&self) -> &Session {
         &self.session
