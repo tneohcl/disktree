@@ -1,0 +1,45 @@
+# disktree as a Flatpak. Build and install for the current user, from the repo root:
+#   flatpak run org.flatpak.Builder --user --install --force-clean \
+#       --install-deps-from=flathub --state-dir=.flatpak-builder build-flatpak \
+#       packaging/flatpak/io.github.tneohcl.Disktree.yml
+# Crates are vendored offline from cargo-sources.json; regenerate it after any Cargo.lock change:
+#   python flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json
+# A disk analyser has to read every folder, so it gets read-only host access.
+# Delete (Trash) does not work in this build, by design.
+app-id: io.github.tneohcl.Disktree
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: disktree
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=host:ro
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/disktree/cargo
+modules:
+  - name: disktree
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/disktree /app/bin/disktree
+      - install -Dm755 target/release/disktree-cli /app/bin/disktree-cli
+      - install -Dm644 data/io.github.tneohcl.Disktree.desktop /app/share/applications/io.github.tneohcl.Disktree.desktop
+      - install -Dm644 data/io.github.tneohcl.Disktree.metainfo.xml /app/share/metainfo/io.github.tneohcl.Disktree.metainfo.xml
+      - install -Dm644 data/io.github.tneohcl.Disktree.png /app/share/icons/hicolor/256x256/apps/io.github.tneohcl.Disktree.png
+      - install -Dm644 LICENSE /app/share/licenses/io.github.tneohcl.Disktree/LICENSE
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .git
+          - build-flatpak
+          - .flatpak-builder
+      - cargo-sources.json
