@@ -3056,7 +3056,10 @@ fn drive_card(ui: &mut egui::Ui, d: &win::DriveInfo) -> egui::Response {
     icons::paint(p, r.left_top() + Vec2::new(14.0, 15.0), if net { icons::NETWORK } else { icons::DRIVE }, 26.0, tint, "");
     let tx = r.min.x + 44.0;
     let font = FontId::new(14.0, icons::semibold());
-    p.text(Pos2::new(tx, r.min.y), egui::Align2::LEFT_TOP, &letter, font.clone(), pal().text);
+    // A long mount point is cut at the card's edge; the tooltip has all of it.
+    let shown = elide(p, &letter, &font, r.max.x - tx).unwrap_or_default();
+    let cut = shown != letter;
+    p.text(Pos2::new(tx, r.min.y), egui::Align2::LEFT_TOP, shown, font.clone(), pal().text);
     let small = FontId::proportional(12.0);
     let name = elide(p, &name, &small, r.max.x - tx).unwrap_or_default();
     p.text(Pos2::new(tx, r.min.y + 20.0), egui::Align2::LEFT_TOP, name, small.clone(), pal().text_dim);
@@ -3080,7 +3083,7 @@ fn drive_card(ui: &mut egui::Ui, d: &win::DriveInfo) -> egui::Response {
             p.text(Pos2::new(tx, r.max.y), egui::Align2::LEFT_BOTTOM, d.problem.as_str(), small, pal().bad);
         }
     }
-    resp
+    if cut { resp.on_hover_text(letter) } else { resp }
 }
 
 /// One row of the drive picker: letter, name, used/free and a usage bar.
@@ -3098,6 +3101,10 @@ fn drive_row(ui: &mut egui::Ui, d: &win::DriveInfo, selected: bool) -> egui::Res
     let font = FontId::proportional(13.0);
     let small = FontId::proportional(11.5);
     let letter = d.root.trim_end_matches('\\');
+    // A very long mount point is cut so it stays clear of "NN% used".
+    let full = letter;
+    let shown = elide(p, full, &FontId::proportional(14.0), r.width() - 80.0).unwrap_or_default();
+    let letter = shown.as_str();
     // The name starts after the drive letter ("C:") or mount point, which is longer on Linux.
     let letter_w = p.layout_no_wrap(letter.to_owned(), FontId::proportional(14.0), pal().text).size().x;
     let name_x = (letter_w + 10.0).max(30.0);
