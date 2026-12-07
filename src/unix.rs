@@ -193,6 +193,10 @@ pub fn mount_kind(m: &Mount) -> Option<DriveKind> {
     if SKIP_UNDER.iter().any(|d| under(d)) {
         return None;
     }
+    // Local mounts under /tmp are programs' own (RustDesk's clipboard), not drives.
+    if under("/tmp") && !NETWORK_FS.contains(&m.fs.as_str()) {
+        return None;
+    }
     if NETWORK_FS.contains(&m.fs.as_str()) {
         Some(DriveKind::Network)
     } else if under("/media") || under("/run/media") {

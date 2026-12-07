@@ -316,3 +316,11 @@ fn the_home_folder_is_listed_as_a_drive_labelled_home() {
     let d = disktree::win::probe_drive(home, DriveKind::Fixed).unwrap();
     assert_eq!(d.label, "Home");
 }
+
+#[test]
+fn a_programs_mount_under_tmp_is_not_a_drive() {
+    let mount = |point: &str, fs: &str| Mount { source: "x".into(), point: point.into(), fs: fs.into() };
+    assert_eq!(mount_kind(&mount("/tmp/RustDesk-1000/cliprdr-server", "fuse")), None);
+    assert_eq!(mount_kind(&mount("/run/host/root/tmp/RustDesk-1000/cliprdr-server", "fuse")), None);
+    assert_eq!(mount_kind(&mount("/tmp/nas", "fuse.sshfs")), Some(DriveKind::Network));
+}
