@@ -13,7 +13,7 @@ The screenshots show a made-up drive (`examples/demo_scan.rs`), not a real one.
 
 **Download** from [Releases](https://github.com/tneohcl/disktree/releases):
 
-- **Windows:** `disktree.exe`, one file with nothing to install; Windows 10 or 11, 64-bit.
+- **Windows:** `disktree-<version>-setup.exe` installs it with a Start menu entry and an uninstaller (Settings > Apps), for your user only, with no admin rights needed; or take `disktree.exe`, one file that runs without installing. Windows 10 or 11, 64-bit.
 - **Linux:** `disktree-<version>-linux-x86_64.tar.gz`; unpack it and run `./disktree`. It needs 64-bit x86 with glibc 2.30 or newer (most distributions from about 2020 on). To build it yourself, see [Linux](#linux).
 
 - **Start screen:** one card per drive (local, then network) with how full it is; click one to scan. While the first scan runs, a progress card shows the phase, the count so far and a Stop button.
@@ -123,6 +123,8 @@ cargo build --release
 Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binaries have no runtime dependencies.
 
 `release.ps1` builds the exes for a GitHub release into `target\dist`. Rust embeds source paths, which include your user folder; the script rewrites them to neutral names and stops if any local path is left.
+
+`packaging\windows\build-installer.ps1` then packs those exes into `target\dist\disktree-<version>-setup.exe` with [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer (`-Build` runs `release.ps1` first). It checks the exes against the `release-info.txt` that `release.ps1` writes next to them, so it refuses exes from another version. The installer script is `packaging\windows\disktree.iss`.
 
 ## Tests
 
