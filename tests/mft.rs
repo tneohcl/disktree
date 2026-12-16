@@ -210,7 +210,7 @@ fn sparse_and_compressed_use_real_cluster_count() {
 fn badclus_volume_sized_stream_is_not_counted() {
     // Real volumes: $BadClus:$Bad claims the whole volume (here 1 TB) without the
     // sparse flag. Only the unnamed $DATA (empty) is real.
-    let mut table: Vec<FileRec> = Vec::new();
+    let mut table = mft_table(400);
     let p = parsed(record(
         mft::REC_IN_USE,
         8,
@@ -235,7 +235,7 @@ fn free_records_are_skipped() {
 
 #[test]
 fn extension_records_merge_into_their_base() {
-    let mut table: Vec<FileRec> = Vec::new();
+    let mut table = mft_table(400);
     // Base record 40: has the first $DATA segment and one name.
     let base = parsed(record(
         mft::REC_IN_USE,
@@ -299,14 +299,34 @@ fn extension_of_record_zero_is_not_a_base_record() {
     assert!(mft::mft_extension_segments(&other).is_empty());
 
     // Merged, the extension lands on record 0, not on a file of its own.
-    let mut table: Vec<FileRec> = Vec::new();
+    let mut table = mft_table(400);
     mft::merge(&mut table, 300, ext);
     assert!(table.get(300).is_none_or(|f| !f.in_use));
 }
 
+/// A table sized to the MFT's record count, as the reader makes it.
+fn mft_table(records: usize) -> Vec<FileRec> {
+    std::iter::repeat_with(FileRec::default).take(records).collect()
+}
+
+#[test]
+fn records_outside_the_table_are_dropped() {
+    // A damaged extension record naming a base far past the end of the MFT
+    // used to grow the table to that size (terabytes); it is dropped now,
+    // and so is a record numbered past the end.
+    let mut table = mft_table(64);
+    let ext = parsed(record(mft::REC_IN_USE, 1, 0x0001_7FFF_FFFF_FFF0, &[file_name(5, 5, NS_WIN32, "x.bin")]));
+    assert!(!ext.is_base);
+    mft::merge(&mut table, 10, ext);
+    let base = parsed(record(mft::REC_IN_USE, 1, 0, &[file_name(5, 5, NS_WIN32, "y.bin")]));
+    mft::merge(&mut table, 64, base);
+    assert_eq!(table.len(), 64, "the table never grows");
+    assert!(table.iter().all(|f| !f.in_use && f.names.is_empty()));
+}
+
 #[test]
 fn tree_from_records_links_parents_and_counts_links_once() {
-    let mut table: Vec<FileRec> = Vec::new();
+    let mut table = mft_table(400);
     let dir = mft::REC_IN_USE | mft::REC_DIRECTORY;
     let recs: Vec<(u64, Vec<u8>)> = vec![
         // Root directory: record 5, its own parent.

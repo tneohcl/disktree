@@ -349,13 +349,39 @@ mod sys {
                     continue;
                 }
             };
-            out.push(raw_entry(
-                item.file_name().to_string_lossy().into_owned(),
-                &md,
-                here.dev(),
-            ));
+            let mut e = raw_entry(item.file_name().to_string_lossy().into_owned(), &md, here.dev());
+            // A bind mount of a folder of the same file system has the same
+            // device number: only the mount table tells. Listed, not entered,
+            // like any other mount point.
+            if md.is_dir() && md.dev() == here.dev() && is_mount_point(&item.path()) {
+                e.attrs |= FA_REPARSE;
+            }
+            out.push(e);
         }
         Ok((out, Some(here.blocks() * 512), partial))
+    }
+
+    /// Whether `path` is a mount point, by the kernel's mount table (read
+    /// again at most once a second: a walk asks for every folder).
+    fn is_mount_point(path: &std::path::Path) -> bool {
+        use std::collections::HashSet;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        type Table = Option<(Instant, Arc<HashSet<Vec<u8>>>)>;
+        static TABLE: Mutex<Table> = Mutex::new(None);
+        let points = {
+            let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            match &*t {
+                Some((at, p)) if at.elapsed() < Duration::from_secs(1) => p.clone(),
+                _ => {
+                    let p = Arc::new(crate::win::mount_points().unwrap_or_default().into_iter().collect::<HashSet<_>>());
+                    *t = Some((Instant::now(), p.clone()));
+                    p
+                }
+            }
+        };
+        points.contains(path.as_os_str().as_bytes())
     }
 }
 

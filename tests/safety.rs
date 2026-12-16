@@ -26,6 +26,18 @@ fn file(size: u64, mtime: u64) -> Entry {
     Entry { size, alloc: size, mtime, ..Default::default() }
 }
 
+/// Last modified, as the scanners record it (a FILETIME).
+fn mtime_of(p: &std::path::Path) -> u64 {
+    let md = fs::symlink_metadata(p).unwrap();
+    #[cfg(windows)]
+    return std::os::windows::fs::MetadataExt::last_write_time(&md);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        disktree::win::unix_to_filetime(md.mtime(), md.mtime_nsec())
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn nothing_inside_the_orphaned_folder_is_real() {
@@ -288,7 +300,8 @@ fn an_edited_saved_scan_cannot_go_through_a_junction() {
     let ok = junction(&root.join("j"), &elsewhere);
     assert!(ok);
     let link = Entry { flags: flags::REPARSE, ..Entry::dir() };
-    let mut s = opened(&root, &[(0, "j", link), (1, "keep.txt", Entry::file(14, 4096))]);
+    let e = Entry { mtime: mtime_of(&elsewhere.join("keep.txt")), ..Entry::file(14, 4096) };
+    let mut s = opened(&root, &[(0, "j", link), (1, "keep.txt", e)]);
     let keep = node(&s, "keep.txt");
     assert!(s.action_blocked(keep).unwrap().contains("not exactly"));
     assert!(s.delete(keep, true).is_err());
@@ -300,7 +313,9 @@ fn a_saved_scan_of_ordinary_folders_still_deletes() {
     let d = tempfile::tempdir().unwrap();
     fs::create_dir(d.path().join("sub")).unwrap();
     fs::write(d.path().join("sub").join("old.tmp"), b"x").unwrap();
-    let mut s = opened(d.path(), &[(0, "sub", Entry::dir()), (1, "old.tmp", Entry::file(1, 4096))]);
+    let old = d.path().join("sub").join("old.tmp");
+    let e = Entry { mtime: mtime_of(&old), ..Entry::file(1, 4096) };
+    let mut s = opened(d.path(), &[(0, "sub", Entry::dir()), (1, "old.tmp", e)]);
     let n = node(&s, "old.tmp");
     assert_eq!(s.action_blocked(n), None);
     s.delete(n, true).unwrap();
@@ -355,9 +370,109 @@ fn an_edited_saved_scan_cannot_use_a_short_name() {
         eprintln!("no short names on this volume; skipped");
         return;
     }
-    let mut s = opened(d.path(), &[(0, &short, Entry::dir()), (1, "keep.txt", Entry::file(8, 4096))]);
+    let e = Entry { mtime: mtime_of(&long.join("keep.txt")), ..Entry::file(8, 4096) };
+    let mut s = opened(d.path(), &[(0, &short, Entry::dir()), (1, "keep.txt", e)]);
     let keep = node(&s, "keep.txt");
     assert!(s.action_blocked(keep).unwrap().contains("not exactly"), "{short}");
     assert!(s.delete(keep, true).is_err());
     assert!(long.join("keep.txt").exists());
+}
+
+// --- Deep review 2026-12-16 (0.2.3) ---------------------------------------
+
+#[test]
+fn a_file_replaced_at_the_same_path_is_refused() {
+    // An app rotates its log: the scanned file goes and a new one takes
+    // its name. Deleting by path would delete the new one.
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("output.log");
+    fs::write(&log, b"old contents").unwrap();
+    let s = scanned(d.path().to_str().unwrap());
+    let n = node(&s, "output.log");
+    assert_eq!(s.action_blocked(n), None, "unchanged at first");
+    fs::remove_file(&log).unwrap();
+    fs::write(&log, b"the new file, which the user never saw").unwrap();
+    let why = s.action_blocked(n).unwrap();
+    assert!(why.contains("size or last-modified"), "{why}");
+    let mut s = s;
+    assert!(s.delete(n, true).is_err());
+    assert!(log.exists(), "the new file is untouched");
+}
+
+#[test]
+fn a_link_that_became_a_real_folder_is_not_deleted_as_only_the_link() {
+    // Scanned as a junction (a symlink on Linux), so the dialog says only
+    // the link goes; then a real folder with files was put in its place.
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let lnk = d.path().join("lnk");
+    assert!(junction(&lnk, &target));
+    let mut s = scanned(d.path().to_str().unwrap());
+    let n = node(&s, "lnk");
+    assert!(s.tree().unwrap().node(n).has(flags::REPARSE));
+    assert_eq!(s.action_blocked(n), None);
+    #[cfg(windows)]
+    fs::remove_dir(&lnk).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&lnk).unwrap();
+    fs::create_dir(&lnk).unwrap();
+    fs::write(lnk.join("work.txt"), b"precious").unwrap();
+    let why = s.action_blocked(n).unwrap();
+    assert!(why.contains("was a link"), "{why}");
+    assert!(s.delete(n, true).is_err());
+    assert!(lnk.join("work.txt").exists());
+}
+
+#[test]
+fn names_that_are_not_plain_text_or_one_component_are_never_acted_on() {
+    let d = tempfile::tempdir().unwrap();
+    for bad in ["a\u{FFFD}b", "..", ".", "", "x\\y", "x/y", "n\0ul"] {
+        let mut b = TreeBuilder::new(d.path().to_str().unwrap());
+        let dir = b.add(0, bad, Entry::dir());
+        let inner = b.add(dir, "inner.txt", file(1, 0));
+        let ok = b.add(0, "ok.txt", file(1, 0));
+        let t = b.finish(ScanStats::default());
+        assert!(t.has_untrusted_name(dir), "{bad:?}");
+        assert!(t.has_untrusted_name(inner), "{bad:?}: and everything below it");
+        assert!(!t.has_untrusted_name(ok));
+        let mut s = Session::new(Disk::default(), || {});
+        s.open_saved(t, false).unwrap();
+        assert!(s.delete_blocked(inner).unwrap().contains("not plain text"), "{bad:?}");
+    }
+    let lossy = d.path().join("a\u{FFFD}b");
+    assert!(disktree::win::delete_path(lossy.to_str().unwrap(), true).is_err(), "delete_path refuses too");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_scan_through_a_junction_into_a_system_folder_stays_protected() {
+    // Typed as an ordinary folder, but it is a junction into System Volume
+    // Information: classification goes by where it really is.
+    let d = tempfile::tempdir().unwrap();
+    let alias = d.path().join("alias");
+    let sys = format!("{}\\System Volume Information", std::env::var("SystemDrive").unwrap_or("C:".into()));
+    assert!(junction(&alias, std::path::Path::new(&sys)), "mklink /J to {sys}");
+    let mut b = TreeBuilder::new(alias.to_str().unwrap());
+    let x = b.add(0, "data.bin", file(10, 0));
+    let t = b.finish(ScanStats::default());
+    let k = node_kinds(&t)[x as usize];
+    fs::remove_dir(&alias).unwrap();
+    assert_eq!(k, Kind::System);
+}
+
+#[cfg(windows)]
+#[test]
+fn deleting_a_web_page_leaves_its_files_folder_alone() {
+    // Windows deletes `page_files` with `page.html` unless told not to;
+    // the user selected only the page.
+    let d = tempfile::tempdir().unwrap();
+    let page = d.path().join("report.html");
+    fs::write(&page, b"<html></html>").unwrap();
+    let files = d.path().join("report_files");
+    fs::create_dir(&files).unwrap();
+    fs::write(files.join("image.png"), b"png").unwrap();
+    assert_eq!(disktree::win::delete_path(page.to_str().unwrap(), true), Ok(true));
+    assert!(!page.exists());
+    assert!(files.join("image.png").exists(), "the companion folder survives");
 }

@@ -58,11 +58,20 @@ fn md_mtime(md: &std::fs::Metadata) -> u64 {
     crate::win::unix_to_filetime(md.mtime(), md.mtime_nsec())
 }
 
+/// Why an item whose path holds U+FFFD (or another name that is not one
+/// plain path component) is not deleted: see [`Tree::has_untrusted_name`].
+pub const LOSSY_NAME: &str =
+    "a name in its path is not plain text on disk, so disktree cannot be sure which item it is; use a file manager";
+
 /// Why the item at `n`'s path no longer looks like the one scanned, if it
-/// does not: it is gone, a file became a folder (or back), or a folder on
-/// the way to it became a link (junction) since the scan. A path cannot prove
-/// it is the same item, but this keeps a delete from following a junction
-/// put in place of a folder. `root_was_link`: whether the scanned folder
+/// does not: it is gone; a file became a folder (or back); a folder on the
+/// way to it became a link (junction); the item itself became a link or
+/// stopped being one (so "only the link" is never a whole folder); or, for
+/// a file, its size or last-modified time differ, as when an app replaced
+/// it with a new file of the same name. A path cannot prove it is the same
+/// item, but a replacement has to match all of these to pass. Folders are
+/// matched by kind and link state only: their own time changes whenever
+/// something inside them does. `root_was_link`: whether the scanned folder
 /// itself was a link when the scan finished ([`is_link`]).
 pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'static str> {
     if n == t.root || is_link(&t.path(t.root)) != root_was_link {
@@ -78,8 +87,20 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
         if md_is_link(&md) && !nd.has(flags::REPARSE) {
             return Some("a folder on its path became a link since the scan; rescan");
         }
-        if a == n && md_is_dir(&md) != nd.is_dir() {
+        if a != n {
+            continue;
+        }
+        if md_is_dir(&md) != nd.is_dir() {
             return Some("it changed on disk since the scan; rescan");
+        }
+        if md_is_link(&md) != nd.has(flags::REPARSE) {
+            return Some("it was a link or mount point when scanned and is not now (or the other way round); rescan");
+        }
+        // Hard-linked files are left out: a directory walk reads their size
+        // and time from the folder listing, which Windows updates lazily for
+        // a file's other names.
+        if !nd.is_dir() && !nd.has(flags::REPARSE) && !t.in_link_group(n) && (md.len() != nd.size || md_mtime(&md) != nd.mtime) {
+            return Some("its size or last-modified time changed since the scan (it may be another file now); rescan");
         }
     }
     None
@@ -172,6 +193,13 @@ fn windows_name(s: &str) -> bool {
     let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
     !s.ends_with(['.', ' ']) && !s.contains(['<', '>', '"', '|', '?', '*']) && !s.chars().any(char::is_control) && !device
+}
+
+/// Whether `n` on disk is still what was scanned ([`changed_since_scan`]);
+/// for a scan opened from a file, which could have been edited, also
+/// [`unsafe_in_saved_scan`].
+fn disk_check(t: &Tree, n: u32, root_was_link: bool, from_file: bool) -> Option<&'static str> {
+    changed_since_scan(t, n, root_was_link).or_else(|| if from_file { unsafe_in_saved_scan(t, n) } else { None })
 }
 
 /// Whether `path` is itself a link (junction, symbolic link, mount point).
@@ -566,6 +594,8 @@ impl Session {
             Some("it is not a real file or folder, or its real place on disk is unknown")
         } else if nd.has(flags::DELETED) {
             Some("it is already deleted")
+        } else if t.has_untrusted_name(n) {
+            Some(LOSSY_NAME)
         } else if self.kinds.get(n as usize) == Some(&Kind::System) {
             Some("Windows needs it (system file)")
         } else {
@@ -584,8 +614,7 @@ impl Session {
     /// from a file, which could have been edited, also
     /// [`unsafe_in_saved_scan`].
     fn disk_check(&self, n: u32) -> Option<&'static str> {
-        let t = self.tree.as_ref()?;
-        changed_since_scan(t, n, self.root_link).or_else(|| if self.from_file { unsafe_in_saved_scan(t, n) } else { None })
+        disk_check(self.tree.as_ref()?, n, self.root_link, self.from_file)
     }
 
     /// Delete `n` on a worker; [`Session::poll`] reports the outcome.
@@ -608,8 +637,15 @@ impl Session {
         let path = t.path(n);
         let (tx, rx) = bounded(1);
         let (del, p2, wake) = (self.disk.delete.clone(), path.clone(), self.wake.clone());
+        let (snap, root_link, from_file) = (t.clone(), self.root_link, self.from_file);
         let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
-            let _ = tx.send(del(&p2, permanent));
+            // Check again on the worker, right before deleting: the item may
+            // have changed since the dialog was answered.
+            let r = match disk_check(&snap, n, root_link, from_file) {
+                Some(why) => Err(why.to_string()),
+                None => del(&p2, permanent),
+            };
+            let _ = tx.send(r);
             wake();
         });
         self.deleting = Some(DeleteJob { node: n, path, permanent, rx });

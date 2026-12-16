@@ -276,11 +276,13 @@ pub fn mft_extension_segments(p: &Parsed) -> Vec<(u64, Vec<Run>)> {
     p.data_runs.iter().filter(|s| s.0 != 0).cloned().collect()
 }
 
-pub fn merge(table: &mut Vec<FileRec>, recno: u64, p: Parsed) {
-    let idx = if p.is_base { recno } else { p.base } as usize;
-    if idx >= table.len() {
-        table.resize_with(idx + 1, FileRec::default);
-    }
+/// Fold record `recno` into `table`, which the caller sizes to the MFT's
+/// record count. A record whose number, or whose base record, lies outside
+/// the table is damaged (an extension can name any 48-bit base) and is
+/// dropped: growing the table to fit it could ask for terabytes.
+pub fn merge(table: &mut [FileRec], recno: u64, p: Parsed) {
+    let idx = if p.is_base { recno } else { p.base };
+    let Some(idx) = usize::try_from(idx).ok().filter(|&i| i < table.len()) else { return };
     let f = &mut table[idx];
     if p.is_base {
         f.in_use = true;

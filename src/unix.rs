@@ -563,6 +563,45 @@ pub fn file_dialog(
     suggested.map(|_| start)
 }
 
+/// Every mount point in this process's view, as raw bytes, from
+/// `/proc/self/mountinfo`. Unlike a device number this sees bind mounts:
+/// a folder of the same file system mounted elsewhere has the same
+/// `st_dev` as its surroundings. `None` when the table cannot be read.
+pub fn mount_points() -> Option<Vec<Vec<u8>>> {
+    std::fs::read("/proc/self/mountinfo").ok().map(|b| parse_mount_points(&b))
+}
+
+/// The mount points (fifth field) of `mountinfo` text, octal escapes undone.
+pub fn parse_mount_points(text: &[u8]) -> Vec<Vec<u8>> {
+    text.split(|&c| c == b'\n')
+        .filter_map(|l| l.split(|&c| c == b' ').filter(|f| !f.is_empty()).nth(4))
+        .map(|f| {
+            let mut out = Vec::with_capacity(f.len());
+            let mut i = 0;
+            while i < f.len() {
+                if f[i] == b'\\' && i + 3 < f.len() && f[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+                    out.push((f[i + 1] - b'0').wrapping_mul(64).wrapping_add((f[i + 2] - b'0') * 8 + (f[i + 3] - b'0')));
+                    i += 4;
+                } else {
+                    out.push(f[i]);
+                    i += 1;
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The first of `points` that is `dir` itself or lies below it (`dir` is a
+/// real path, with no link on the way).
+pub fn mount_at_or_below<'a>(dir: &[u8], points: &'a [Vec<u8>]) -> Option<&'a [u8]> {
+    let dir = match dir {
+        [rest @ .., b'/'] if !rest.is_empty() => rest,
+        d => d,
+    };
+    points.iter().map(Vec::as_slice).find(|p| *p == dir || (p.starts_with(dir) && (dir == b"/" || p.get(dir.len()) == Some(&b'/'))))
+}
+
 /// The first item below `dir` (not following links) on a device other
 /// than `dev`: a drive mounted inside it. Also an item that cannot be
 /// looked at, as nothing is known about what it is.
@@ -609,6 +648,23 @@ pub fn delete_path(path: &str, permanent: bool) -> Result<bool, String> {
             && let Some(m) = mounted_inside(Path::new(path), md.dev())
         {
             return Err(format!("it holds a mounted drive ({}); unmount that first", m.display()));
+        }
+        // A bind mount of a folder of the same file system has the same
+        // device number, so the check above cannot see it; the kernel's
+        // mount table can. Deleting through one would empty the folder it
+        // shows, which the user never selected.
+        if md.is_dir() {
+            use std::os::unix::ffi::OsStrExt;
+            let real = std::fs::canonicalize(path).map_err(|e| format!("could not check it for mounted folders: {e}"))?;
+            let points = mount_points().ok_or("the list of mounted folders (/proc/self/mountinfo) could not be read, so a folder mounted inside it cannot be ruled out; use a file manager")?;
+            if let Some(m) = mount_at_or_below(real.as_os_str().as_bytes(), &points) {
+                let m = String::from_utf8_lossy(m);
+                return Err(if m.as_bytes() == real.as_os_str().as_bytes() {
+                    "it is a mounted folder; unmount it instead".to_string()
+                } else {
+                    format!("a folder is mounted inside it ({m}); unmount that first")
+                });
+            }
         }
         let r = if md.is_dir() {
             std::fs::remove_dir_all(path)
