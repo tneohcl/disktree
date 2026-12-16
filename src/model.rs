@@ -511,19 +511,21 @@ impl Tree {
         false
     }
 
-    /// Whether `i` is one name of a file with several hard links.
+    /// Whether `i` is one name of a file with several hard links in the
+    /// tree (a folder rescan also keeps groups of one, which do not count).
     pub fn in_link_group(&self, i: u32) -> bool {
-        self.link_of.contains_key(&i)
+        self.link_of.get(&i).and_then(|g| self.links.get(g)).is_some_and(|names| names.len() > 1)
     }
 
     /// Whether a name from `i` up to the root cannot be trusted to lead back
     /// to the item on disk: not valid text on disk (read with U+FFFD, so it
     /// may spell a sibling), or not a single path component (empty, `.`,
     /// `..`, or holding a separator or NUL), as a damaged MFT record can say.
+    /// (`\` is a separator on Windows only: a Linux name may hold one.)
     pub fn has_untrusted_name(&self, i: u32) -> bool {
         self.ancestry(i).into_iter().filter(|&a| a != self.root).any(|a| {
             let s = self.name(a);
-            s.is_empty() || s == "." || s == ".." || s.contains(['\u{FFFD}', '\\', '/', '\0'])
+            s.is_empty() || s == "." || s == ".." || s.contains(['\u{FFFD}', '/', '\0']) || (cfg!(windows) && s.contains('\\'))
         })
     }
 

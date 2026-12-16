@@ -13,7 +13,7 @@
 //!   one tree; a watcher whose answer arrives after a rescan is dropped.
 
 use crate::format::bytes;
-use crate::kind::{Kind, node_kinds};
+use crate::kind::{Kind, node_kinds_at, real_root};
 use crate::model::{Tree, flags};
 use crate::scan::{Progress, ScanRequest, scan};
 use crossbeam_channel::{Receiver, bounded};
@@ -93,7 +93,11 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
         if md_is_dir(&md) != nd.is_dir() {
             return Some("it changed on disk since the scan; rescan");
         }
-        if md_is_link(&md) != nd.has(flags::REPARSE) {
+        // Became a link: a delete would act on whatever it points to. A folder
+        // that stopped being one: "only the link" would now delete a whole
+        // folder. (A file that stopped being one is a cloud file brought
+        // back on disk: deleting it deletes that one file, as confirmed.)
+        if md_is_link(&md) && !nd.has(flags::REPARSE) || nd.is_dir() && nd.has(flags::REPARSE) && !md_is_link(&md) {
             return Some("it was a link or mount point when scanned and is not now (or the other way round); rescan");
         }
         // Hard-linked files are left out: a directory walk reads their size
@@ -103,7 +107,32 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
             return Some("its size or last-modified time changed since the scan (it may be another file now); rescan");
         }
     }
+    #[cfg(unix)]
+    if mounted_on_the_way(t, n) {
+        return Some("a folder on its path is a mounted folder now; rescan");
+    }
     None
+}
+
+/// On Linux: whether a folder between the scanned folder and `n` is a
+/// mount point now. The scan never enters one, so one there was mounted
+/// since, and a bind mount of a folder of the same file system looks like
+/// any other folder: only the mount table tells.
+#[cfg(unix)]
+fn mounted_on_the_way(t: &Tree, n: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(root), Some(parent)) = (std::fs::canonicalize(t.path(t.root)), std::path::Path::new(&t.path(n)).parent().map(|p| p.to_path_buf())) else {
+        return false;
+    };
+    let Ok(parent) = std::fs::canonicalize(parent) else { return false };
+    let (root, parent) = (root.as_os_str().as_bytes(), parent.as_os_str().as_bytes());
+    let points = crate::win::mount_points().unwrap_or_default();
+    points.iter().any(|p| {
+        p.len() > root.len()
+            && p.starts_with(root)
+            && (root == b"/" || p.get(root.len()) == Some(&b'/'))
+            && (p.as_slice() == parent || parent.starts_with(p) && parent.get(p.len()) == Some(&b'/'))
+    })
 }
 
 /// More checks for an item of a scan opened from a file, which may have
@@ -185,6 +214,17 @@ fn verbatim(path: &str) -> String {
     }
 }
 
+/// Whether a name from `n` up to the scanned folder is one Windows would
+/// read as another item's: `reports.` opens `reports`.
+#[cfg(windows)]
+fn windows_spelling_differs(t: &Tree, n: u32) -> bool {
+    t.ancestry(n).into_iter().filter(|&a| a != t.root).any(|a| !windows_name(t.name(a)))
+}
+#[cfg(unix)]
+fn windows_spelling_differs(_: &Tree, _: u32) -> bool {
+    false
+}
+
 /// A name Windows takes as it is: no trailing dot or space, no wildcard or
 /// control character, not a device name (`CON`, `NUL`, `COM1`, ...).
 #[cfg(windows)]
@@ -198,8 +238,21 @@ fn windows_name(s: &str) -> bool {
 /// Whether `n` on disk is still what was scanned ([`changed_since_scan`]);
 /// for a scan opened from a file, which could have been edited, also
 /// [`unsafe_in_saved_scan`].
-fn disk_check(t: &Tree, n: u32, root_was_link: bool, from_file: bool) -> Option<&'static str> {
-    changed_since_scan(t, n, root_was_link).or_else(|| if from_file { unsafe_in_saved_scan(t, n) } else { None })
+fn disk_check(t: &Tree, n: u32, root: &RootState, from_file: bool) -> Option<&'static str> {
+    if root.real.is_some() && real_root(t) != root.real {
+        return Some("a link on the way to the scanned folder leads somewhere else now; rescan");
+    }
+    changed_since_scan(t, n, root.link).or_else(|| if from_file { unsafe_in_saved_scan(t, n) } else { None })
+}
+
+/// What the scanned folder itself was when the tree was made.
+#[derive(Clone, Debug, Default)]
+struct RootState {
+    /// It was a link ([`is_link`]).
+    link: bool,
+    /// Its real location ([`real_root`]), to catch a link on the way that
+    /// was pointed somewhere else since.
+    real: Option<String>,
 }
 
 /// Whether `path` is itself a link (junction, symbolic link, mount point).
@@ -379,8 +432,12 @@ struct DeleteJob {
     node: u32,
     path: String,
     permanent: bool,
-    rx: Receiver<Result<bool, String>>,
+    rx: Receiver<DeleteOutcome>,
 }
+
+/// What a delete worker found: `Err` when its own last check refused the
+/// item and nothing was touched; otherwise what [`DeleteFn`] said.
+type DeleteOutcome = Result<Result<bool, String>, &'static str>;
 
 struct WatchJob {
     generation: u64,
@@ -407,6 +464,8 @@ pub struct Session {
     disk: Disk,
     /// The scanned folder was a link when the scan finished.
     root_link: bool,
+    /// Its real location then ([`real_root`]).
+    root_real: Option<String>,
     /// The tree was opened from a saved scan ([`Session::open_saved`]).
     from_file: bool,
     /// Called from a worker when its result is ready (the window repaints).
@@ -425,6 +484,7 @@ impl Session {
             watching: None,
             disk,
             root_link: false,
+            root_real: None,
             from_file: false,
             wake: Arc::new(wake),
         }
@@ -432,6 +492,17 @@ impl Session {
 
     /// Whether the scanned folder was a link when it was scanned (saved
     /// with a scan, see [`Session::open_saved`]).
+    fn root_state(&self) -> RootState {
+        RootState { link: self.root_link, real: self.root_real.clone() }
+    }
+
+    /// Classify `tree`'s nodes by where its scanned folder really is, and
+    /// remember that place.
+    fn set_kinds(&mut self, tree: &Tree) {
+        self.root_real = real_root(tree);
+        self.kinds = node_kinds_at(tree, self.root_real.as_deref());
+    }
+
     pub fn root_link(&self) -> bool {
         self.root_link
     }
@@ -562,7 +633,7 @@ impl Session {
         if self.is_busy() {
             return Err("Wait for the current scan or delete to finish.");
         }
-        self.kinds = node_kinds(&tree);
+        self.set_kinds(&tree);
         self.root_link = root_link;
         self.from_file = true;
         self.tree = Some(Arc::new(tree));
@@ -596,6 +667,8 @@ impl Session {
             Some("it is already deleted")
         } else if t.has_untrusted_name(n) {
             Some(LOSSY_NAME)
+        } else if windows_spelling_differs(t, n) {
+            Some("a name in its path is one Windows reads as another (trailing dot or space, or a device name); use a file manager")
         } else if self.kinds.get(n as usize) == Some(&Kind::System) {
             Some("Windows needs it (system file)")
         } else {
@@ -614,7 +687,7 @@ impl Session {
     /// from a file, which could have been edited, also
     /// [`unsafe_in_saved_scan`].
     fn disk_check(&self, n: u32) -> Option<&'static str> {
-        disk_check(self.tree.as_ref()?, n, self.root_link, self.from_file)
+        disk_check(self.tree.as_ref()?, n, &self.root_state(), self.from_file)
     }
 
     /// Delete `n` on a worker; [`Session::poll`] reports the outcome.
@@ -637,13 +710,13 @@ impl Session {
         let path = t.path(n);
         let (tx, rx) = bounded(1);
         let (del, p2, wake) = (self.disk.delete.clone(), path.clone(), self.wake.clone());
-        let (snap, root_link, from_file) = (t.clone(), self.root_link, self.from_file);
+        let (snap, root, from_file) = (t.clone(), self.root_state(), self.from_file);
         let _ = std::thread::Builder::new().name("delete".into()).spawn(move || {
             // Check again on the worker, right before deleting: the item may
             // have changed since the dialog was answered.
-            let r = match disk_check(&snap, n, root_link, from_file) {
-                Some(why) => Err(why.to_string()),
-                None => del(&p2, permanent),
+            let r = match disk_check(&snap, n, &root, from_file) {
+                Some(why) => Err(why),
+                None => Ok(del(&p2, permanent)),
             };
             let _ = tx.send(r);
             wake();
@@ -737,7 +810,7 @@ impl Session {
                 (_, Some(_)) if s.stopped.is_some() => out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false)),
                 (Ok((tree, msg)), Some((_, generation))) => {
                     if generation == self.generation {
-                        self.kinds = node_kinds(&tree);
+                        self.set_kinds(&tree);
                         self.tree = Some(Arc::new(tree));
                         self.generation += 1;
                         out.push(Event::Refreshed(msg));
@@ -746,7 +819,7 @@ impl Session {
                 (Err(e), Some(_)) if e == "cancelled" => out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false)),
                 (Err(e), Some(_)) => out.push(Event::Notice(format!("Couldn't scan {} again: {e}.", s.path), true)),
                 (Ok((tree, _)), None) => {
-                    self.kinds = node_kinds(&tree);
+                    self.set_kinds(&tree);
                     self.root_link = is_link(&tree.path(tree.root));
                     self.from_file = false;
                     self.tree = Some(Arc::new(tree));
@@ -807,7 +880,25 @@ impl Session {
         out
     }
 
-    fn delete_done(&mut self, d: DeleteJob, r: Result<bool, String>, out: &mut Vec<Event>) {
+    fn delete_done(&mut self, d: DeleteJob, r: DeleteOutcome, out: &mut Vec<Event>) {
+        // Refused by the worker's last check: nothing was touched. A batch
+        // skips it, as it skips one refused before it started.
+        let r = match r {
+            Ok(r) => r,
+            Err(why) => {
+                let name = self.tree.as_ref().map(|t| t.name(d.node).to_string()).unwrap_or_default();
+                match &mut self.batch {
+                    Some(b) => {
+                        b.skipped.push(format!("{name} ({why})"));
+                        return self.next_in_batch(out);
+                    }
+                    None => {
+                        out.push(Event::Notice(format!("Not deleted: {} ({why}).", d.path), true));
+                        return;
+                    }
+                }
+            }
+        };
         if self.batch.is_some() {
             let (mut deleted, mut stopped, mut freed) = (false, None, 0);
             match r {

@@ -418,16 +418,39 @@ fn a_link_that_became_a_real_folder_is_not_deleted_as_only_the_link() {
     fs::remove_file(&lnk).unwrap();
     fs::create_dir(&lnk).unwrap();
     fs::write(lnk.join("work.txt"), b"precious").unwrap();
+    // Windows lists a junction as a folder, so the link state is what
+    // differs; Linux lists a symlink as a file, so the kind differs first.
     let why = s.action_blocked(n).unwrap();
-    assert!(why.contains("was a link"), "{why}");
+    assert!(why.contains("was a link") || cfg!(unix) && why.contains("changed"), "{why}");
     assert!(s.delete(n, true).is_err());
     assert!(lnk.join("work.txt").exists());
 }
 
 #[test]
+fn names_each_system_reads_as_they_are_are_still_deleted() {
+    // A Linux name may hold a backslash; Windows reads `reports.` as
+    // `reports`, so there it is refused.
+    let d = tempfile::tempdir().unwrap();
+    let mut b = TreeBuilder::new(d.path().to_str().unwrap());
+    let back = b.add(0, "draft\\notes.txt", file(1, 0));
+    let dot = b.add(0, "reports.", Entry::dir());
+    let t = b.finish(ScanStats::default());
+    let mut s = Session::new(Disk::default(), || {});
+    s.open_saved(t, false).unwrap();
+    if cfg!(windows) {
+        assert!(s.delete_blocked(back).is_some());
+        assert!(s.delete_blocked(dot).unwrap().contains("reads as another"));
+    } else {
+        assert_eq!(s.delete_blocked(back), None);
+        assert_eq!(s.delete_blocked(dot), None);
+    }
+}
+
+#[test]
 fn names_that_are_not_plain_text_or_one_component_are_never_acted_on() {
     let d = tempfile::tempdir().unwrap();
-    for bad in ["a\u{FFFD}b", "..", ".", "", "x\\y", "x/y", "n\0ul"] {
+    let backslash = if cfg!(windows) { "x\\y" } else { "x/y" };
+    for bad in ["a\u{FFFD}b", "..", ".", "", backslash, "x/y", "n\0ul"] {
         let mut b = TreeBuilder::new(d.path().to_str().unwrap());
         let dir = b.add(0, bad, Entry::dir());
         let inner = b.add(dir, "inner.txt", file(1, 0));
@@ -475,4 +498,64 @@ fn deleting_a_web_page_leaves_its_files_folder_alone() {
     assert_eq!(disktree::win::delete_path(page.to_str().unwrap(), true), Ok(true));
     assert!(!page.exists());
     assert!(files.join("image.png").exists(), "the companion folder survives");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_to_the_scanned_folder_pointed_elsewhere_after_the_scan_is_refused() {
+    // Scanned through `alias` (a junction to `a`); then `alias` was pointed
+    // at `b`, which has a folder of the same name. The root is a link both
+    // times and `sub` is a folder both times: only its real place differs.
+    let d = tempfile::tempdir().unwrap();
+    for side in ["a", "b"] {
+        fs::create_dir_all(d.path().join(side).join("sub")).unwrap();
+        fs::write(d.path().join(side).join("sub").join("f.txt"), side).unwrap();
+    }
+    let alias = d.path().join("alias");
+    assert!(junction(&alias, &d.path().join("a")));
+    let mut s = scanned(alias.to_str().unwrap());
+    let sub = node(&s, "sub");
+    assert_eq!(s.action_blocked(sub), None);
+    fs::remove_dir(&alias).unwrap();
+    assert!(junction(&alias, &d.path().join("b")));
+    let why = s.action_blocked(sub).unwrap();
+    assert!(why.contains("somewhere else"), "{why}");
+    assert!(s.delete(sub, true).is_err());
+    assert!(d.path().join("b").join("sub").join("f.txt").exists());
+    fs::remove_dir(&alias).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_mounted_over_a_folder_above_the_item_after_the_scan_is_refused() {
+    // Scanned scratch/sub/logs; then a same-device folder `work` was bind-
+    // mounted over scratch/sub. Deleting `logs` would empty work/logs.
+    // Mounting needs root: run under `unshare -rm` to exercise it.
+    let d = tempfile::tempdir().unwrap();
+    let scratch = d.path().join("scratch");
+    fs::create_dir_all(scratch.join("sub").join("logs")).unwrap();
+    let work = d.path().join("work");
+    fs::create_dir_all(work.join("logs")).unwrap();
+    fs::write(work.join("logs").join("precious.txt"), b"keep me").unwrap();
+    let mut s = scanned(scratch.to_str().unwrap());
+    let logs = node(&s, "logs");
+    assert_eq!(s.action_blocked(logs), None);
+    let sub = scratch.join("sub");
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(&work)
+        .arg(&sub)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if !mounted {
+        eprintln!("cannot bind-mount here (not root); skipped");
+        return;
+    }
+    let why = s.action_blocked(logs);
+    let r = s.delete(logs, true);
+    let _ = std::process::Command::new("umount").arg(&sub).status();
+    assert!(why.is_some_and(|w| w.contains("mounted")), "{why:?}");
+    assert!(r.is_err());
+    assert!(work.join("logs").join("precious.txt").exists());
 }

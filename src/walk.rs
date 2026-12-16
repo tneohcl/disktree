@@ -361,15 +361,23 @@ mod sys {
         Ok((out, Some(here.blocks() * 512), partial))
     }
 
+    type Table = Option<(std::time::Instant, std::sync::Arc<std::collections::HashSet<Vec<u8>>>)>;
+    static TABLE: std::sync::Mutex<Table> = std::sync::Mutex::new(None);
+
+    /// Read the mount table afresh at the next [`is_mount_point`]: called
+    /// when a walk starts, so it never goes by a table from before a mount.
+    pub fn forget_mounts() {
+        *TABLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Whether `path` is a mount point, by the kernel's mount table (read
-    /// again at most once a second: a walk asks for every folder).
+    /// when a walk starts, then again at most once a second: a walk asks for
+    /// every folder).
     fn is_mount_point(path: &std::path::Path) -> bool {
         use std::collections::HashSet;
         use std::os::unix::ffi::OsStrExt;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
-        type Table = Option<(Instant, Arc<HashSet<Vec<u8>>>)>;
-        static TABLE: Mutex<Table> = Mutex::new(None);
         let points = {
             let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
             match &*t {
@@ -426,6 +434,8 @@ pub fn scan_walk_opts(
     streams: bool,
     ids: bool,
 ) -> Result<Tree, String> {
+    #[cfg(unix)]
+    sys::forget_mounts();
     let root = if root.ends_with(SEP) {
         root.to_string()
     } else {
