@@ -595,6 +595,25 @@ pub fn parse_mount_points(text: &[u8]) -> Vec<Vec<u8>> {
 /// The first of `points` that is `dir` itself or lies below it (`dir` is a
 /// real path, with no link on the way).
 pub fn mount_at_or_below<'a>(dir: &[u8], points: &'a [Vec<u8>]) -> Option<&'a [u8]> {
+    mount_at_or_below_inner(dir, points)
+}
+
+/// Every mount's ID (the mount table's first field, unique while it is
+/// mounted) and mount point, in the table's order.
+pub fn mount_ids() -> Option<Vec<(String, Vec<u8>)>> {
+    let b = std::fs::read("/proc/self/mountinfo").ok()?;
+    Some(
+        b.split(|&c| c == b'\n')
+            .filter_map(|l| {
+                let id = l.split(|&c| c == b' ').next().filter(|f| !f.is_empty())?;
+                let point = parse_mount_points(l).pop()?;
+                Some((String::from_utf8_lossy(id).into_owned(), point))
+            })
+            .collect(),
+    )
+}
+
+fn mount_at_or_below_inner<'a>(dir: &[u8], points: &'a [Vec<u8>]) -> Option<&'a [u8]> {
     let dir = match dir {
         [rest @ .., b'/'] if !rest.is_empty() => rest,
         d => d,

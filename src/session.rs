@@ -93,11 +93,11 @@ pub fn changed_since_scan(t: &Tree, n: u32, root_was_link: bool) -> Option<&'sta
         if md_is_dir(&md) != nd.is_dir() {
             return Some("it changed on disk since the scan; rescan");
         }
-        // Became a link: a delete would act on whatever it points to. A folder
-        // that stopped being one: "only the link" would now delete a whole
-        // folder. (A file that stopped being one is a cloud file brought
-        // back on disk: deleting it deletes that one file, as confirmed.)
-        if md_is_link(&md) && !nd.has(flags::REPARSE) || nd.is_dir() && nd.has(flags::REPARSE) && !md_is_link(&md) {
+        // Became a link: a delete would act on whatever it points to.
+        // Stopped being one: the dialog said only the link goes, and a real
+        // file or folder took its place. (A cloud file brought back on disk
+        // is refused too, until a rescan: it cannot be told apart.)
+        if md_is_link(&md) != nd.has(flags::REPARSE) {
             return Some("it was a link or mount point when scanned and is not now (or the other way round); rescan");
         }
         // Hard-linked files are left out: a directory walk reads their size
@@ -216,9 +216,20 @@ fn verbatim(path: &str) -> String {
 
 /// Whether a name from `n` up to the scanned folder is one Windows would
 /// read as another item's: `reports.` opens `reports`.
+/// The scanned folder's own path counts too: a walk opens it as typed.
 #[cfg(windows)]
 fn windows_spelling_differs(t: &Tree, n: u32) -> bool {
-    t.ancestry(n).into_iter().filter(|&a| a != t.root).any(|a| !windows_name(t.name(a)))
+    let root = t.path(t.root);
+    let rest = root
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| root.strip_prefix(r"\\"))
+        .map(|r| r.splitn(3, '\\').nth(2).unwrap_or(""))
+        .unwrap_or_else(|| {
+            let r = root.strip_prefix(r"\\?\").unwrap_or(&root);
+            r.get(3..).unwrap_or("")
+        });
+    rest.split('\\').filter(|c| !c.is_empty()).any(|c| !windows_name(c))
+        || t.ancestry(n).into_iter().filter(|&a| a != t.root).any(|a| !windows_name(t.name(a)))
 }
 #[cfg(unix)]
 fn windows_spelling_differs(_: &Tree, _: u32) -> bool {
@@ -226,21 +237,27 @@ fn windows_spelling_differs(_: &Tree, _: u32) -> bool {
 }
 
 /// A name Windows takes as it is: no trailing dot or space, no wildcard or
-/// control character, not a device name (`CON`, `NUL`, `COM1`, ...).
+/// control character (U+0001 to U+001F), not a device name (`CON`, `NUL`,
+/// `COM1`, `LPT¹`, ...).
 #[cfg(windows)]
 fn windows_name(s: &str) -> bool {
     let base = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
-    !s.ends_with(['.', ' ']) && !s.contains(['<', '>', '"', '|', '?', '*']) && !s.chars().any(char::is_control) && !device
+    let numbered = |p: &str| {
+        base.strip_prefix(p).is_some_and(|d| {
+            let mut c = d.chars();
+            matches!((c.next(), c.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+        })
+    };
+    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT");
+    !s.ends_with(['.', ' ']) && !s.contains(['<', '>', '"', '|', '?', '*']) && !s.chars().any(|c| c <= '\u{1F}') && !device
 }
 
 /// Whether `n` on disk is still what was scanned ([`changed_since_scan`]);
 /// for a scan opened from a file, which could have been edited, also
 /// [`unsafe_in_saved_scan`].
 fn disk_check(t: &Tree, n: u32, root: &RootState, from_file: bool) -> Option<&'static str> {
-    if root.real.is_some() && real_root(t) != root.real {
-        return Some("a link on the way to the scanned folder leads somewhere else now; rescan");
+    if root.id.is_some() && root_identity(t) != root.id {
+        return Some("the scanned folder's path leads somewhere else now (a link, mapped drive or mount changed); rescan");
     }
     changed_since_scan(t, n, root.link).or_else(|| if from_file { unsafe_in_saved_scan(t, n) } else { None })
 }
@@ -250,9 +267,45 @@ fn disk_check(t: &Tree, n: u32, root: &RootState, from_file: bool) -> Option<&'s
 struct RootState {
     /// It was a link ([`is_link`]).
     link: bool,
-    /// Its real location ([`real_root`]), to catch a link on the way that
-    /// was pointed somewhere else since.
-    real: Option<String>,
+    /// Which folder its path led to ([`root_identity`]), to catch a link,
+    /// mapped drive or mount on the way that was changed since.
+    id: Option<String>,
+}
+
+/// Which folder the scanned folder's path leads to now. On Windows: its
+/// real location ([`real_root`]), or for a mapped drive the share it is
+/// mapped to (a share itself is not asked: it may not answer). On Linux:
+/// its real path and the mount it is on (the mount table's ID), so a
+/// folder mounted over it, or over a folder above it, shows.
+#[cfg(windows)]
+pub fn root_identity(t: &Tree) -> Option<String> {
+    let typed = t.path(t.root);
+    if !crate::win::is_remote(&typed) {
+        return real_root(t);
+    }
+    let p = typed.strip_prefix(r"\\?\").unwrap_or(&typed);
+    match p.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => Some(format!("mapped to {}", crate::win::unc_of(p).unwrap_or_default())),
+        _ => None,
+    }
+}
+#[cfg(unix)]
+pub fn root_identity(t: &Tree) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let typed = t.path(t.root);
+    let typed = if typed.len() > 1 { typed.trim_end_matches('/') } else { typed.as_str() };
+    let path = if crate::win::is_remote(typed) { std::path::PathBuf::from(typed) } else { std::fs::canonicalize(typed).ok()? };
+    let p = path.as_os_str().as_bytes();
+    // Mounts stack: of those at or above the path, the last listed with the
+    // longest mount point is the one in use.
+    let mut best: Option<(usize, String)> = None;
+    for (id, point) in crate::win::mount_ids()? {
+        let covers = point == b"/" || p == point.as_slice() || p.starts_with(&point) && p.get(point.len()) == Some(&b'/');
+        if covers && best.as_ref().is_none_or(|(len, _)| point.len() >= *len) {
+            best = Some((point.len(), id));
+        }
+    }
+    best.map(|(_, id)| format!("{} on mount {id}", path.display()))
 }
 
 /// Whether `path` is itself a link (junction, symbolic link, mount point).
@@ -323,13 +376,13 @@ impl Default for Disk {
 fn rescan(
     snap: &Tree,
     n: u32,
-    root_link: bool,
+    root: &RootState,
     path: &str,
     skip_streams: bool,
     drive_figures: bool,
     progress: &Progress,
 ) -> Result<(Tree, String), String> {
-    if let Some(why) = changed_since_scan(snap, n, root_link) {
+    if let Some(why) = disk_check(snap, n, root, false) {
         return Err(why.to_string());
     }
     progress.set_phase("walking folders");
@@ -464,8 +517,10 @@ pub struct Session {
     disk: Disk,
     /// The scanned folder was a link when the scan finished.
     root_link: bool,
-    /// Its real location then ([`real_root`]).
+    /// Its real location then ([`real_root`]), for the kinds.
     root_real: Option<String>,
+    /// Which folder its path led to then ([`root_identity`]).
+    root_id: Option<String>,
     /// The tree was opened from a saved scan ([`Session::open_saved`]).
     from_file: bool,
     /// Called from a worker when its result is ready (the window repaints).
@@ -485,6 +540,7 @@ impl Session {
             disk,
             root_link: false,
             root_real: None,
+            root_id: None,
             from_file: false,
             wake: Arc::new(wake),
         }
@@ -493,13 +549,14 @@ impl Session {
     /// Whether the scanned folder was a link when it was scanned (saved
     /// with a scan, see [`Session::open_saved`]).
     fn root_state(&self) -> RootState {
-        RootState { link: self.root_link, real: self.root_real.clone() }
+        RootState { link: self.root_link, id: self.root_id.clone() }
     }
 
     /// Classify `tree`'s nodes by where its scanned folder really is, and
     /// remember that place.
     fn set_kinds(&mut self, tree: &Tree) {
         self.root_real = real_root(tree);
+        self.root_id = root_identity(tree);
         self.kinds = node_kinds_at(tree, self.root_real.as_deref());
     }
 
@@ -608,14 +665,14 @@ impl Session {
         if let Some(w) = &mut self.watching {
             w.recheck = true;
         }
-        let root_link = self.root_link;
+        let root = self.root_state();
         let progress = Arc::new(Progress::default());
         let (tx, rx) = bounded(1);
         let (p2, wake, path2) = (progress.clone(), self.wake.clone(), path.clone());
         std::thread::Builder::new()
             .name("rescan".into())
             .spawn(move || {
-                let _ = tx.send(rescan(&snap, n, root_link, &path2, skip_streams, drive_figures, &p2));
+                let _ = tx.send(rescan(&snap, n, &root, &path2, skip_streams, drive_figures, &p2));
                 wake();
             })
             .expect("spawn scan thread");
@@ -810,7 +867,9 @@ impl Session {
                 (_, Some(_)) if s.stopped.is_some() => out.push(Event::Notice("Folder scan stopped; nothing changed.".into(), false)),
                 (Ok((tree, msg)), Some((_, generation))) => {
                     if generation == self.generation {
-                        self.set_kinds(&tree);
+                        // Same scanned folder: keep what it was at the scan,
+                        // so a link or mount changed since is still caught.
+                        self.kinds = node_kinds_at(&tree, self.root_real.as_deref());
                         self.tree = Some(Arc::new(tree));
                         self.generation += 1;
                         out.push(Event::Refreshed(msg));

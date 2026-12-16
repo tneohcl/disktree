@@ -427,7 +427,7 @@ fn a_link_that_became_a_real_folder_is_not_deleted_as_only_the_link() {
 }
 
 #[test]
-fn names_each_system_reads_as_they_are_are_still_deleted() {
+fn names_are_judged_by_the_rules_of_the_system_they_are_on() {
     // A Linux name may hold a backslash; Windows reads `reports.` as
     // `reports`, so there it is refused.
     let d = tempfile::tempdir().unwrap();
@@ -444,6 +444,30 @@ fn names_each_system_reads_as_they_are_are_still_deleted() {
         assert_eq!(s.delete_blocked(back), None);
         assert_eq!(s.delete_blocked(dot), None);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_name_rules_cover_the_scanned_folder_and_only_real_control_characters() {
+    // U+0085 is a valid Windows name character; `LPT¹` is a device; and a
+    // scanned folder spelled `reports.` opens `reports`.
+    let d = tempfile::tempdir().unwrap();
+    let mut b = TreeBuilder::new(d.path().to_str().unwrap());
+    let nel = b.add(0, "te\u{0085}st.txt", file(1, 0));
+    let dev = b.add(0, "LPT\u{00B9}.txt", file(1, 0));
+    let t = b.finish(ScanStats::default());
+    let mut s = Session::new(Disk::default(), || {});
+    s.open_saved(t, false).unwrap();
+    assert_eq!(s.delete_blocked(nel), None);
+    assert!(s.delete_blocked(dev).unwrap().contains("reads as another"));
+
+    let root = format!("{}\\reports.", d.path().display());
+    let mut b = TreeBuilder::new(&root);
+    let sub = b.add(0, "sub", Entry::dir());
+    let t = b.finish(ScanStats::default());
+    let mut s = Session::new(Disk::default(), || {});
+    s.open_saved(t, false).unwrap();
+    assert!(s.delete_blocked(sub).unwrap().contains("reads as another"));
 }
 
 #[test]
@@ -556,6 +580,94 @@ fn a_folder_mounted_over_a_folder_above_the_item_after_the_scan_is_refused() {
     let r = s.delete(logs, true);
     let _ = std::process::Command::new("umount").arg(&sub).status();
     assert!(why.is_some_and(|w| w.contains("mounted")), "{why:?}");
+    assert!(r.is_err());
+    assert!(work.join("logs").join("precious.txt").exists());
+}
+
+#[test]
+fn a_file_link_replaced_by_a_real_file_is_refused() {
+    // Scanned as a link (the dialog says only the link goes); then a real
+    // file took its name.
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("target.log"), b"t").unwrap();
+    let lnk = d.path().join("latest.log");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(d.path().join("target.log"), &lnk).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(d.path().join("target.log"), &lnk).is_ok();
+    if !made {
+        eprintln!("cannot make a file symlink here (Windows needs Developer Mode); skipped");
+        return;
+    }
+    let mut s = scanned(d.path().to_str().unwrap());
+    let n = node(&s, "latest.log");
+    assert!(s.tree().unwrap().node(n).has(flags::REPARSE));
+    fs::remove_file(&lnk).unwrap();
+    fs::write(&lnk, b"a real file the user never selected").unwrap();
+    assert!(s.action_blocked(n).unwrap().contains("was a link"));
+    assert!(s.delete(n, true).is_err());
+    assert!(lnk.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_rescan_after_the_junction_was_pointed_elsewhere_keeps_refusing() {
+    let d = tempfile::tempdir().unwrap();
+    for side in ["a", "b"] {
+        for sub in ["sub", "other"] {
+            fs::create_dir_all(d.path().join(side).join(sub)).unwrap();
+            fs::write(d.path().join(side).join(sub).join("f.txt"), side).unwrap();
+        }
+    }
+    let alias = d.path().join("alias");
+    assert!(junction(&alias, &d.path().join("a")));
+    let mut s = scanned(alias.to_str().unwrap());
+    fs::remove_dir(&alias).unwrap();
+    assert!(junction(&alias, &d.path().join("b")));
+    // Rescanning one folder must not make the tree look like `b` was scanned.
+    let sub = node(&s, "sub");
+    let _ = s.rescan_folder(sub);
+    let t0 = Instant::now();
+    while s.is_busy() {
+        s.poll();
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let other = node(&s, "other");
+    assert!(s.action_blocked(other).unwrap().contains("somewhere else"));
+    assert!(d.path().join("b").join("other").join("f.txt").exists());
+    fs::remove_dir(&alias).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_mounted_over_the_scanned_folder_after_the_scan_is_refused() {
+    // Scanned scratch; then a same-device folder was bind-mounted over
+    // scratch itself. Run under `unshare -rm` to exercise it.
+    let d = tempfile::tempdir().unwrap();
+    let scratch = d.path().join("scratch");
+    fs::create_dir_all(scratch.join("logs")).unwrap();
+    let work = d.path().join("work");
+    fs::create_dir_all(work.join("logs")).unwrap();
+    fs::write(work.join("logs").join("precious.txt"), b"keep me").unwrap();
+    let mut s = scanned(scratch.to_str().unwrap());
+    let logs = node(&s, "logs");
+    assert_eq!(s.action_blocked(logs), None);
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(&work)
+        .arg(&scratch)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if !mounted {
+        eprintln!("cannot bind-mount here (not root); skipped");
+        return;
+    }
+    let why = s.action_blocked(logs);
+    let r = s.delete(logs, true);
+    let _ = std::process::Command::new("umount").arg(&scratch).status();
+    assert!(why.is_some_and(|w| w.contains("somewhere else")), "{why:?}");
     assert!(r.is_err());
     assert!(work.join("logs").join("precious.txt").exists());
 }
