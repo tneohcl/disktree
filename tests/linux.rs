@@ -9,7 +9,10 @@ use disktree::model::{Entry, NONE, ScanStats, Tree, TreeBuilder, flags};
 use disktree::scan::{is_drive_root, normalise};
 use disktree::scan::Progress;
 use disktree::walk::scan_walk;
-use disktree::win::{DriveKind, Mount, delete_path, mount_kind, mounted_inside, parse_mounts, unescape_mount};
+use disktree::win::{
+    DriveKind, Mount, delete_path, mount_at_or_below, mount_kind, mounted_inside, parse_mount_points, parse_mounts,
+    unescape_mount,
+};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 
@@ -323,4 +326,59 @@ fn a_programs_mount_under_tmp_is_not_a_drive() {
     assert_eq!(mount_kind(&mount("/tmp/RustDesk-1000/cliprdr-server", "fuse")), None);
     assert_eq!(mount_kind(&mount("/run/host/root/tmp/RustDesk-1000/cliprdr-server", "fuse")), None);
     assert_eq!(mount_kind(&mount("/tmp/nas", "fuse.sshfs")), Some(DriveKind::Network));
+}
+
+#[test]
+fn the_mount_table_lists_bind_mounts_by_path() {
+    let text = b"22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+                 40 22 8:2 /work /scratch/my\\040bind rw - ext4 /dev/sda2 rw\n\
+                 41 22 0:5 / /proc rw - proc proc rw\n";
+    let points = parse_mount_points(text);
+    assert_eq!(points, vec![b"/".to_vec(), b"/scratch/my bind".to_vec(), b"/proc".to_vec()]);
+    assert_eq!(mount_at_or_below(b"/scratch", &points), Some(&b"/scratch/my bind"[..]));
+    assert_eq!(mount_at_or_below(b"/scratch/", &points), Some(&b"/scratch/my bind"[..]));
+    assert_eq!(mount_at_or_below(b"/scratch/my bind", &points), Some(&b"/scratch/my bind"[..]), "the folder itself");
+    assert_eq!(mount_at_or_below(b"/scratch/my", &points), None, "a name that only starts the same");
+    assert_eq!(mount_at_or_below(b"/home/me", &points), None);
+    assert!(mount_at_or_below(b"/", &points).is_some());
+}
+
+#[test]
+fn a_permanent_delete_never_empties_a_bind_mounted_folder() {
+    // A bind mount of a folder of the same file system has the same device
+    // number, so only the mount table shows it. Mounting needs root: run
+    // this under `unshare -rm` (a user and mount namespace) to exercise it.
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let scratch = tmp.path().join("scratch");
+    let bind = scratch.join("bind");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&bind).unwrap();
+    fs::write(work.join("precious.txt"), b"keep me").unwrap();
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(&work)
+        .arg(&bind)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !mounted {
+        eprintln!("cannot bind-mount here (not root); skipped");
+        return;
+    }
+    assert_eq!(fs::metadata(&bind).unwrap().dev(), fs::metadata(&scratch).unwrap().dev(), "same device number");
+    let r = delete_path(scratch.to_str().unwrap(), true);
+    let r2 = delete_path(bind.to_str().unwrap(), true);
+    let _ = std::process::Command::new("umount").arg(&bind).status();
+    assert!(r.is_err_and(|e| e.contains("mounted inside")), "the folder holding the bind mount is refused");
+    assert!(r2.is_err_and(|e| e.contains("mounted folder")), "the bind mount itself is refused");
+    assert_eq!(fs::read(work.join("precious.txt")).unwrap(), b"keep me");
+
+    // The walk lists the bind mount but does not count what it shows twice.
+    let _ = std::process::Command::new("mount").arg("--bind").arg(&work).arg(&bind).status();
+    let t = scan_walk(tmp.path().to_str().unwrap(), &Progress::default()).unwrap();
+    let _ = std::process::Command::new("umount").arg(&bind).status();
+    let b = find(&t, "bind")[0];
+    assert!(t.node(b).has(flags::REPARSE), "listed as a mount point");
+    assert!(t.children(b).is_empty(), "not entered");
 }

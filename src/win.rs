@@ -553,15 +553,25 @@ pub fn file_dialog(owner: Option<isize>, suggested: Option<&str>, kind: &str, ex
 /// gone, `Ok(false)` when it was cancelled.
 pub fn delete_path(path: &str, permanent: bool) -> Result<bool, String> {
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+        SHFileOperationW,
     };
+    // A name that is not valid text on disk was read with a replacement
+    // character, so the path may name another item (or none): refuse.
+    if path.contains('\u{FFFD}') {
+        return Err(crate::session::LOSSY_NAME.into());
+    }
     // Double-NUL terminated list with one entry.
     let mut from: Vec<u16> = path.encode_utf16().collect();
     from.extend([0, 0]);
+    // FOF_NO_CONNECTED_ELEMENTS: without it Windows also deletes "connected"
+    // files, such as `page_files` next to `page.html`, which the user never
+    // selected or saw in the dialog.
+    let base = FOF_NOCONFIRMATION | FOF_NO_CONNECTED_ELEMENTS;
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: if permanent { FOF_NOCONFIRMATION.0 as u16 } else { (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING).0 as u16 },
+        fFlags: if permanent { base.0 as u16 } else { (base | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16 },
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };

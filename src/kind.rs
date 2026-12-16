@@ -96,13 +96,23 @@ const ROOT_SYSTEM_FILES: [&str; 4] = ["pagefile.sys", "hiberfil.sys", "swapfile.
 /// drive scan, and anything under `System Volume Information` or `$Extend`,
 /// also when the scan starts inside one of them.
 pub fn node_kinds(t: &Tree) -> Vec<Kind> {
-    let drive_root = t.name(t.root).ends_with(":\\");
+    node_kinds_at(t, real_root(t).as_deref())
+}
+
+/// [`node_kinds`] with the scanned folder's real location ([`real_root`])
+/// already looked up.
+pub fn node_kinds_at(t: &Tree, real: Option<&str>) -> Vec<Kind> {
+    // Go by where the scanned folder really is, not by how it was typed: a
+    // junction (or a junction on the way) can lead into a system area, or
+    // to a drive's root, under another name.
+    let drive_root = t.name(t.root).ends_with(":\\") || real.is_some_and(|r| r.ends_with(":\\"));
+    let root_sys = inside_system_folder(t.name(t.root)) || real.is_some_and(inside_system_folder);
     let mut kinds = vec![Kind::Other; t.nodes.len()];
     let mut ext_kind: Vec<Kind> = t.exts.iter().map(|e| kind_of(e)).collect();
     if ext_kind.is_empty() {
         ext_kind.push(Kind::Other);
     }
-    let mut stack: Vec<(u32, bool)> = vec![(t.root, inside_system_folder(t.name(t.root)))];
+    let mut stack: Vec<(u32, bool)> = vec![(t.root, root_sys)];
     while let Some((i, sys)) = stack.pop() {
         let nd = t.node(i);
         let name = t.name(i);
@@ -127,6 +137,42 @@ pub fn node_kinds(t: &Tree) -> Vec<Kind> {
         }
     }
     kinds
+}
+
+/// The scanned folder's final path with every link on the way resolved
+/// (Windows only; Linux has no system items), when it is on disk. Not
+/// looked up for a network path: a share that does not answer would hold
+/// up the window.
+pub fn real_root(t: &Tree) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let typed = t.path(t.root);
+    if crate::win::is_remote(&typed) {
+        return None;
+    }
+    if let Ok(p) = std::fs::canonicalize(&typed) {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    // Canonicalising opens the folder, which a system folder refuses (access
+    // denied): follow the links on the way by reading them instead.
+    let mut path = std::path::PathBuf::from(&typed);
+    'again: for _ in 0..32 {
+        let parts: Vec<_> = path.components().collect();
+        let mut prefix = std::path::PathBuf::new();
+        for (i, c) in parts.iter().enumerate() {
+            prefix.push(c);
+            if std::fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
+                let target = std::fs::read_link(&prefix).ok()?;
+                let mut next = if target.is_absolute() { target } else { prefix.parent()?.join(target) };
+                next.extend(&parts[i + 1..]);
+                path = next;
+                continue 'again;
+            }
+        }
+        return Some(path.to_string_lossy().into_owned());
+    }
+    None
 }
 
 /// Whether a scanned folder path lies inside a drive's own system area
