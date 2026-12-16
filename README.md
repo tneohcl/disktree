@@ -124,7 +124,7 @@ Needs the Rust MSVC toolchain (VS Build Tools with the C++ workload). The binari
 
 `release.ps1` builds the exes for a GitHub release into `target\dist`. Rust embeds source paths, which include your user folder; the script rewrites them to neutral names and stops if any local path is left.
 
-`packaging\windows\build-installer.ps1` then packs those exes into `target\dist\disktree-<version>-setup.exe` with [Inno Setup](https://jrsoftware.org/isinfo.php) (`-Build` runs `release.ps1` first). The installer script is `packaging\windows\disktree.iss`.
+`packaging\windows\build-installer.ps1` then packs those exes into `target\dist\disktree-<version>-setup.exe` with [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer (`-Build` runs `release.ps1` first). It checks the exes against the `release-info.txt` that `release.ps1` writes next to them, so it refuses exes from another version. The installer script is `packaging\windows\disktree.iss`.
 
 ## Tests
 

@@ -29,6 +29,10 @@ try {
 $dist = Join-Path $root 'target\dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $leaks = @([regex]::Escape($env:USERPROFILE), [regex]::Escape($root), '\\Users\\') -join '|'
+$version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+# release-info.txt records which version these exes are and their hashes, so the installer
+# build (packaging\windows\build-installer.ps1) can refuse stale or swapped exes.
+$info = @("version $version")
 foreach ($name in 'disktree.exe', 'disktree-cli.exe') {
     $exe = Join-Path $root "target\dist-build\release\$name"
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
@@ -37,5 +41,7 @@ foreach ($name in 'disktree.exe', 'disktree-cli.exe') {
     Copy-Item $exe $dist -Force
     $hash = (Get-FileHash (Join-Path $dist $name) -Algorithm SHA256).Hash.ToLower()
     '{0,-18} {1,6:N1} MB  sha256 {2}' -f $name, ((Get-Item $exe).Length / 1MB), $hash
+    $info += "$hash  $name"
 }
-"Ready in $dist"
+[IO.File]::WriteAllLines((Join-Path $dist 'release-info.txt'), [string[]]$info)
+"Ready in $dist (disktree $version)"

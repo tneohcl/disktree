@@ -2,12 +2,16 @@
 ; (next to this file), which passes the version and the folder holding the release exes:
 ;   ISCC.exe /DAppVersion=0.2.3 /DDistDir=..\..\target\dist /DOutDir=..\..\target\dist disktree.iss
 ;
-; Installs for the current user by default (no admin, %LOCALAPPDATA%\Programs\disktree);
-; the first page offers "all users" (Program Files, needs admin). Adds a Start menu entry,
-; an optional desktop shortcut and an uninstall entry in Settings > Apps. Settings in
-; %APPDATA%\disktree are left alone on uninstall; the "Scan with disktree" Explorer menu
-; the app can add is removed.
+; Installs for the current user only (no admin, %LOCALAPPDATA%\Programs\disktree). There is
+; no all-users mode on purpose: two install modes can share one folder and uninstall log, and
+; disktree asks for admin itself when a scan needs it. Adds a Start menu entry, an optional
+; desktop shortcut and an uninstall entry in Settings > Apps. Settings in %APPDATA%\disktree
+; are left alone on uninstall; the "Scan with disktree" Explorer menu is removed only when it
+; starts this install's exe.
 
+#if Ver < EncodeVer(6, 3, 0)
+  #error Inno Setup 6.3 or newer is needed (x64compatible)
+#endif
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z (build-installer.ps1 does)
 #endif
@@ -31,7 +35,6 @@ DefaultDirName={autopf}\disktree
 DefaultGroupName=disktree
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -63,14 +66,61 @@ Name: "{autodesktop}\disktree"; Filename: "{app}\disktree.exe"; Tasks: desktopic
 Filename: "{app}\disktree.exe"; Description: "{cm:LaunchProgram,disktree}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// The app's own "Scan with disktree" Explorer menu (Options) lives under HKCU and points at
-// this exe; take it out on uninstall so Explorer does not keep a dead entry.
+// Before copying anything, make sure neither exe is in use (Restart Manager cannot close a
+// copy running in another session), so an upgrade never leaves one old and one new exe.
+function FileLocked(const Path: String): Boolean;
+var
+  S: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then Exit;
+  // A running exe can be renamed but not opened for writing.
+  try
+    S := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+    S.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Locked: String;
+begin
+  Result := '';
+  Locked := '';
+  if FileLocked(ExpandConstant('{app}\disktree.exe')) then Locked := Locked + #13#10 + '  disktree.exe';
+  if FileLocked(ExpandConstant('{app}\disktree-cli.exe')) then Locked := Locked + #13#10 + '  disktree-cli.exe';
+  if Locked <> '' then
+    Result := 'disktree is still running and these files are in use:' + Locked + #13#10#13#10 + 'Close every disktree window, then run Setup again.';
+end;
+
+// The app's "Scan with disktree" Explorer menu (Options) lives under HKCU. Remove a key only
+// when its command starts this install's exe (`"exe" "%1"`), so a menu set up by another
+// copy of disktree keeps working.
+procedure RemoveMenuKeyIfOurs(const Key: String);
+var
+  Cmd, Exe: String;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKCU, Key + '\command', '', Cmd) then Exit;
+  Exe := Trim(Cmd);
+  if Copy(Exe, 1, 1) = '"' then
+  begin
+    Delete(Exe, 1, 1);
+    P := Pos('"', Exe);
+    if P > 0 then Exe := Copy(Exe, 1, P - 1);
+  end;
+  if CompareText(Exe, ExpandConstant('{app}\disktree.exe')) = 0 then
+    RegDeleteKeyIncludingSubkeys(HKCU, Key);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\disktree');
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\Background\shell\disktree');
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Drive\shell\disktree');
+    RemoveMenuKeyIfOurs('Software\Classes\Directory\shell\disktree');
+    RemoveMenuKeyIfOurs('Software\Classes\Directory\Background\shell\disktree');
+    RemoveMenuKeyIfOurs('Software\Classes\Drive\shell\disktree');
   end;
 end;
