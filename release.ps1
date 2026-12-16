@@ -20,6 +20,11 @@ $flags = @(
 )
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 try {
+    # Remove the previous exes first: if the build writes elsewhere (CARGO_BUILD_TARGET set,
+    # say), the copy below then fails instead of recording old exes under the new version.
+    foreach ($name in 'disktree.exe', 'disktree-cli.exe') {
+        Remove-Item (Join-Path $root "target\dist-build\release\$name") -ErrorAction SilentlyContinue
+    }
     & cargo build --release --bins --locked --manifest-path (Join-Path $root 'Cargo.toml') --target-dir (Join-Path $root 'target\dist-build')
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 } finally {
@@ -35,6 +40,7 @@ $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^\s*ver
 $info = @("version $version")
 foreach ($name in 'disktree.exe', 'disktree-cli.exe') {
     $exe = Join-Path $root "target\dist-build\release\$name"
+    if (-not (Test-Path $exe)) { throw "$name was not built into target\dist-build\release (is CARGO_BUILD_TARGET set?)" }
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
     $found = [regex]::Matches($text, $leaks, 'IgnoreCase').Count
     if ($found) { throw "$name still contains $found local path(s); not copied to target\dist" }

@@ -83,16 +83,52 @@ begin
   end;
 end;
 
+function LockedFiles(const Dir: String): String;
+begin
+  Result := '';
+  if FileLocked(Dir + '\disktree.exe') then Result := Result + #13#10 + '  disktree.exe';
+  if FileLocked(Dir + '\disktree-cli.exe') then Result := Result + #13#10 + '  disktree-cli.exe';
+end;
+
+// Where the registered install is, if any: one uninstall entry per user (fixed AppId).
+function PreviousInstallDir(): String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{E0CDAF75-6CA9-422E-AFB2-AA080C83F3D0}_is1', 'Inno Setup: App Path', Result) then
+    Result := RemoveBackslashUnlessRoot(Result);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Locked, Prev: String;
+begin
+  Result := '';
+  // An upgrade must go to the registered folder (/DIR elsewhere would leave a second copy
+  // whose uninstaller could remove the new copy's Settings entry).
+  Prev := PreviousInstallDir();
+  if (Prev <> '') and FileExists(Prev + '\disktree.exe') and (CompareText(Prev, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
+  begin
+    Result := 'disktree is already installed in:' + #13#10 + '  ' + Prev + #13#10#13#10 + 'Uninstall it first (Settings > Apps) to install it somewhere else.';
+    Exit;
+  end;
+  Locked := LockedFiles(ExpandConstant('{app}'));
+  if Locked <> '' then
+    Result := 'disktree is still running and these files are in use:' + Locked + #13#10#13#10 + 'Close every disktree window, then run Setup again.';
+end;
+
+// Same check before uninstalling, so a running disktree is never left behind without
+// its shortcuts and Settings entry.
+function InitializeUninstall(): Boolean;
 var
   Locked: String;
 begin
-  Result := '';
-  Locked := '';
-  if FileLocked(ExpandConstant('{app}\disktree.exe')) then Locked := Locked + #13#10 + '  disktree.exe';
-  if FileLocked(ExpandConstant('{app}\disktree-cli.exe')) then Locked := Locked + #13#10 + '  disktree-cli.exe';
+  Result := True;
+  Locked := LockedFiles(ExpandConstant('{app}'));
   if Locked <> '' then
-    Result := 'disktree is still running and these files are in use:' + Locked + #13#10#13#10 + 'Close every disktree window, then run Setup again.';
+  begin
+    SuppressibleMsgBox('disktree is still running and these files are in use:' + Locked + #13#10#13#10 + 'Close every disktree window, then uninstall again.', mbError, MB_OK, IDOK);
+    Result := False;
+  end;
 end;
 
 // The app's "Scan with disktree" Explorer menu (Options) lives under HKCU. Remove a key only
